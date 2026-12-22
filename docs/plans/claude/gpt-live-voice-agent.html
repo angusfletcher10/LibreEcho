@@ -1,0 +1,492 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GPT-Live voice agent plan</title>
+<meta name="claude:search" content="Architecture plan for running a GPT-Live voice agent on a LibreEcho smart speaker. Covers the microphone front end, client delegation with a fast tool-calling race, session states, an audio lab for beam and noise-suppression visualisation, and build phases. A technical design document with system diagrams, a latency budget chart and tables.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@600&display=swap" rel="stylesheet">
+<style>
+/* Layout idea: one reading column (max 72ch) with full-width figures that break out to 1040px. */
+:root{
+  --bg:#f3f5f6; --panel:#ffffff; --ink:#16242c; --muted:#56666f; --line:#c9d2d7;
+  --accent:#0a7f8f; --accent-soft:#d8eef1; --fast:#b3590a; --fast-soft:#fbe9d3;
+  --display:"IBM Plex Sans Condensed","Arial Narrow",sans-serif;
+  --body:"IBM Plex Sans",system-ui,sans-serif;
+  --mono:"IBM Plex Mono",ui-monospace,Menlo,monospace;
+}
+@media (prefers-color-scheme:dark){
+  :root:not([data-theme="light"]){
+    --bg:#10181c; --panel:#18232a; --ink:#e4ecef; --muted:#9aabb3; --line:#34444d;
+    --accent:#4cc3d2; --accent-soft:#16363c; --fast:#f0a556; --fast-soft:#3d2a14;
+    color-scheme:dark;
+  }
+}
+:root[data-theme="dark"]{
+  --bg:#10181c; --panel:#18232a; --ink:#e4ecef; --muted:#9aabb3; --line:#34444d;
+  --accent:#4cc3d2; --accent-soft:#16363c; --fast:#f0a556; --fast-soft:#3d2a14;
+  color-scheme:dark;
+}
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 var(--body)}
+main{max-width:1072px;margin:0 auto;padding:40px 16px 80px;display:flex;flex-direction:column;gap:56px}
+section{display:flex;flex-direction:column;gap:18px}
+.col{max-width:72ch}
+h1,h2,h3{font-family:var(--display);font-weight:600;text-wrap:balance;margin:0;line-height:1.15}
+h1{font-size:40px;letter-spacing:-0.01em}
+h2{font-size:27px;padding-top:14px;border-top:2px solid var(--ink)}
+h3{font-size:19px;margin-top:6px}
+p,ul,ol{margin:0}
+ul,ol{padding-left:22px;display:flex;flex-direction:column;gap:6px}
+.lede{font-size:19px;line-height:1.5}
+.meta{font:13px var(--mono);color:var(--muted)}
+code{font:0.88em var(--mono);background:var(--accent-soft);padding:1px 5px;border-radius:3px;overflow-wrap:anywhere}
+a{color:var(--accent)}
+a:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px}
+.summary div{background:var(--panel);border:1px solid var(--line);border-left:4px solid var(--accent);padding:14px 16px;border-radius:4px}
+.summary div.fast{border-left-color:var(--fast)}
+.summary b{display:block;font:600 16px var(--display);margin-bottom:4px}
+.summary span{font-size:14.5px;color:var(--muted);line-height:1.45;display:block}
+figure{margin:0;background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:16px}
+.scroll{overflow-x:auto}
+figure svg{display:block;width:100%;height:auto;min-width:760px}
+figcaption{font-size:14px;color:var(--muted);margin-top:12px;max-width:80ch}
+svg text{font-family:var(--body);fill:var(--ink);font-size:12.5px}
+svg .t{font-weight:600;font-size:13.5px}
+svg .s{fill:var(--muted);font-size:11.5px}
+svg .m{font-family:var(--mono);font-size:11px;fill:var(--muted)}
+svg .box{fill:var(--panel);stroke:var(--ink);stroke-width:1.3}
+svg .zone{fill:none;stroke:var(--line);stroke-width:1.3;stroke-dasharray:5 4}
+svg .hot{fill:var(--accent-soft);stroke:var(--accent);stroke-width:1.6}
+svg .race{fill:var(--fast-soft);stroke:var(--fast);stroke-width:1.6}
+svg .w{stroke:var(--ink);stroke-width:1.3;fill:none}
+svg .wa{stroke:var(--accent);stroke-width:1.6;fill:none}
+svg .wf{stroke:var(--fast);stroke-width:1.6;fill:none}
+svg .grid{stroke:var(--line);stroke-width:1}
+svg .ah{fill:var(--ink)} svg .aha{fill:var(--accent)} svg .ahf{fill:var(--fast)}
+svg .bar{fill:var(--accent)} svg .barf{fill:var(--fast)} svg .barm{fill:var(--line)}
+svg .ft{fill:var(--fast)} svg .at{fill:var(--accent)}
+.tw{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-size:14.5px;background:var(--panel);border:1px solid var(--line);border-radius:6px}
+th,td{text-align:left;vertical-align:top;padding:9px 12px;border-bottom:1px solid var(--line);line-height:1.45}
+th{font:600 13px var(--body);color:var(--muted);text-transform:none;white-space:nowrap}
+tr:last-child td{border-bottom:0}
+td:first-child{font-weight:500;min-width:130px}
+.num{font-variant-numeric:tabular-nums;white-space:nowrap}
+.note{background:var(--fast-soft);border:1px solid var(--fast);border-radius:6px;padding:14px 16px;font-size:15px}
+.note b{font-family:var(--display);font-size:16px}
+.lab{display:grid;grid-template-columns:minmax(240px,300px) 1fr;gap:20px;align-items:start}
+.lab svg{min-width:0}
+@media (max-width:720px){.lab{grid-template-columns:1fr} h1{font-size:31px}}
+.pill{display:inline-block;font:500 11.5px var(--mono);padding:2px 8px;border-radius:99px;border:1px solid var(--line);color:var(--muted);white-space:nowrap}
+.pill.a{border-color:var(--accent);color:var(--accent)}
+.pill.f{border-color:var(--fast);color:var(--fast)}
+</style>
+</head>
+<body>
+<main>
+
+<section>
+  <p class="meta">LibreEcho · design plan · 21 December 2026 · nothing built yet</p>
+  <h1>GPT-Live voice agent with self-run fast delegation</h1>
+  <p class="lede col">GPT-Live does the listening and talking. The Echo cleans up the audio before it leaves and runs its own delegate, which races a tool picker against an argument writer so most commands finish before GPT-Live would say "one moment". An audio lab in the control centre shows every stage of the microphone chain so it can be tuned with evidence.</p>
+  <div class="summary">
+    <div><b>Voice layer</b><span><code>gpt-live-1.2</code> over a server-side WebSocket from the device, opened by the wake word and closed after a short follow-up window.</span></div>
+    <div class="fast"><b>Delegation</b><span>Client delegation. An on-device delegate runs local grammar, the Decisions API and a <code>gpt-6-luna</code> function call at the same time.</span></div>
+    <div><b>Audio front end</b><span>Echo cancel, 12-beam beamformer, optional noise suppression. Echo cancellation is the gate for full duplex.</span></div>
+    <div><b>Audio lab</b><span>Live taps at every stage, beam and direction view, echo and noise metrics, capture bundles and an offline replay tool.</span></div>
+  </div>
+</section>
+
+<section>
+  <h2>What exists today and what the APIs give us</h2>
+  <div class="col" style="display:flex;flex-direction:column;gap:14px">
+    <h3>On the device (from this repo's release notes and docs)</h3>
+    <ul>
+      <li>Wake engine: openWakeWord on ONNX, 80 ms blocks of 16 kHz mono.</li>
+      <li>Echo 2nd Gen pickup: 12 fixed beams over four of the microphones, following the strongest talker, with a live direction view at <code>GET /api/v1/microphones/beams</code> (0.14.4).</li>
+      <li>A wake-word echo canceller, selectable microphone mixing, and an experimental steady-noise suppressor (0.14.6).</li>
+      <li>Service daemons for playback, timers, buttons, lights and Home Assistant in LibreEcho-UI.</li>
+      <li>The 0.14.0 note says "GPT-Live voice is not part of 0.14 and is hidden in the UI", so some GPT-Live code already exists in LibreEcho-UI. That repo is not checked out here, so I have not read it. Step zero is to read it and decide whether to extend or replace it.</li>
+    </ul>
+    <h3>GPT-Live (from OpenAI's developer docs)</h3>
+    <ul>
+      <li>WebSocket at <code>wss://api.openai.com/v1/live/sessions</code>. Send <code>session.start</code>, wait for <code>session.started</code>, then stream.</li>
+      <li>Audio is mono 16-bit PCM at 24 kHz or 16 kHz, fixed for the session, and input and output share the same format.</li>
+      <li>Full duplex: it listens while it speaks. The only turn-taking knob is <code>speech_eagerness</code>. The docs name no echo cancellation or noise reduction option, so the device has to supply both.</li>
+      <li>No "output finished" event on WebSocket. The device has to track what it has actually played.</li>
+      <li>Client delegation: <code>session.delegation.created</code> arrives with an id and no task text. You collect transcripts yourself from <code>session.input_transcript.delta</code>, and answer with <code>session.commentary.append</code> (spoken) or <code>session.thinking.append</code> (silent), each up to 500 tokens.</li>
+      <li>Pricing on the 1.2 model page: $0.05 per minute active, $0.02 per minute standby. Backend model calls are billed separately.</li>
+    </ul>
+    <div class="note"><b>Model names.</b> I could not find a model called Astra Instant. What exists: <code>gpt-6-luna</code> (small and fast, also what the Decisions API runs on), <code>gpt-6.3-astra</code> (larger, accepts audio), and the <code>chat-latest</code> alias that tracks ChatGPT's Instant model. The plan uses Luna for speed and Astra for hard requests, and phase 0 measures all three from the device before committing. The Decisions API details below come from press coverage, which disagrees on latency (150 to 230 ms) and on whether it is beta or GA; I found no primary OpenAI page for it.</div>
+  </div>
+</section>
+
+<section>
+  <h2>System overview</h2>
+  <figure>
+    <div class="scroll">
+    <svg viewBox="0 0 980 520" role="img" aria-label="System overview: on the Echo, microphones feed an audio front end, which feeds the wake engine and the Live session daemon. The daemon streams audio to GPT-Live and passes transcripts and delegation events to an on-device delegate, which races the Decisions API, a Luna function call and Astra, then runs tools on the device.">
+      <defs>
+        <marker id="a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="ah"/></marker>
+        <marker id="a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="aha"/></marker>
+        <marker id="a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="ahf"/></marker>
+      </defs>
+      <rect class="zone" x="16" y="16" width="540" height="488" rx="8"/>
+      <text class="s" x="30" y="38">Echo, on device</text>
+      <rect class="zone" x="676" y="16" width="288" height="488" rx="8"/>
+      <text class="s" x="690" y="38">OpenAI</text>
+
+      <rect class="box" x="36" y="64" width="110" height="52" rx="5"/>
+      <text class="t" x="91" y="86" text-anchor="middle">Mic array</text>
+      <text class="s" x="91" y="103" text-anchor="middle">7 channels</text>
+
+      <rect class="hot" x="186" y="64" width="160" height="52" rx="5"/>
+      <text class="t" x="266" y="86" text-anchor="middle">Audio front end</text>
+      <text class="s" x="266" y="103" text-anchor="middle">echo cancel · beams · NS</text>
+
+      <rect class="box" x="386" y="64" width="150" height="52" rx="5"/>
+      <text class="t" x="461" y="86" text-anchor="middle">Wake engine</text>
+      <text class="s" x="461" y="103" text-anchor="middle">openWakeWord, local</text>
+
+      <line class="w" x1="146" y1="90" x2="184" y2="90" marker-end="url(#a1)"/>
+      <line class="w" x1="346" y1="90" x2="384" y2="90" marker-end="url(#a1)"/>
+
+      <rect class="box" x="36" y="184" width="140" height="60" rx="5"/>
+      <text class="t" x="106" y="210" text-anchor="middle">Playback</text>
+      <text class="s" x="106" y="227" text-anchor="middle">audiod · speaker</text>
+
+      <rect class="hot" x="226" y="184" width="310" height="60" rx="5"/>
+      <text class="t" x="381" y="210" text-anchor="middle">Live session daemon</text>
+      <text class="s" x="381" y="227" text-anchor="middle">WebSocket, session state, playback tracking</text>
+
+      <polyline class="w" points="106,184 106,150 216,150 216,118" marker-end="url(#a1)"/>
+      <text class="s" x="112" y="168">echo reference</text>
+      <line class="wa" x1="266" y1="116" x2="266" y2="182" marker-end="url(#a2)"/>
+      <text class="s" x="273" y="172">clean speech</text>
+      <line class="w" x1="461" y1="116" x2="461" y2="182" marker-end="url(#a1)"/>
+      <text class="s" x="468" y="150">opens</text>
+      <text class="s" x="468" y="164">session</text>
+      <line class="wa" x1="226" y1="214" x2="178" y2="214" marker-end="url(#a2)"/>
+      <text class="s" x="201" y="204" text-anchor="middle">reply</text>
+
+      <rect class="race" x="226" y="320" width="310" height="60" rx="5"/>
+      <text class="t" x="381" y="346" text-anchor="middle">Delegate</text>
+      <text class="s" x="381" y="363" text-anchor="middle">speculative race, commit gate</text>
+
+      <line class="w" x1="330" y1="244" x2="330" y2="318" marker-end="url(#a1)"/>
+      <text class="s" x="322" y="276" text-anchor="end">transcripts,</text>
+      <text class="s" x="322" y="290" text-anchor="end">delegation.created</text>
+      <line class="wf" x1="432" y1="320" x2="432" y2="246" marker-end="url(#a3)"/>
+      <text class="s" x="440" y="276">commentary,</text>
+      <text class="s" x="440" y="290">thinking</text>
+
+      <rect class="box" x="36" y="424" width="500" height="60" rx="5"/>
+      <text class="t" x="286" y="450" text-anchor="middle">Tool registry</text>
+      <text class="s" x="286" y="467" text-anchor="middle">timers and alarms · radio and volume · weather · clock · Home Assistant</text>
+      <line class="wf" x1="381" y1="380" x2="381" y2="422" marker-end="url(#a3)"/>
+      <text class="s" x="389" y="406">runs tool</text>
+
+      <rect class="hot" x="692" y="184" width="256" height="60" rx="5"/>
+      <text class="t" x="820" y="210" text-anchor="middle">GPT-Live</text>
+      <text class="s" x="820" y="227" text-anchor="middle">gpt-live-1.2 · hears and speaks</text>
+      <line class="wa" x1="536" y1="204" x2="690" y2="204" marker-end="url(#a2)"/>
+      <text class="s" x="614" y="196" text-anchor="middle">audio up</text>
+      <line class="wa" x1="692" y1="228" x2="538" y2="228" marker-end="url(#a2)"/>
+      <text class="s" x="614" y="244" text-anchor="middle">audio + events down</text>
+
+      <rect class="race" x="692" y="300" width="256" height="44" rx="5"/>
+      <text class="t" x="820" y="320" text-anchor="middle">Decisions API</text>
+      <text class="s" x="820" y="335" text-anchor="middle">picks the tool</text>
+      <rect class="race" x="692" y="356" width="256" height="44" rx="5"/>
+      <text class="t" x="820" y="376" text-anchor="middle">gpt-6-luna function call</text>
+      <text class="s" x="820" y="391" text-anchor="middle">writes the arguments</text>
+      <rect class="box" x="692" y="412" width="256" height="44" rx="5"/>
+      <text class="t" x="820" y="432" text-anchor="middle">gpt-6.3-astra</text>
+      <text class="s" x="820" y="447" text-anchor="middle">multi-step and open questions</text>
+
+      <line class="wf" x1="536" y1="340" x2="690" y2="323" marker-end="url(#a3)"/>
+      <line class="wf" x1="536" y1="352" x2="690" y2="377" marker-end="url(#a3)"/>
+      <line class="w" x1="536" y1="364" x2="690" y2="432" marker-end="url(#a1)"/>
+      <text class="s ft" x="614" y="310" text-anchor="middle">raced together</text>
+      <text class="s" x="604" y="424" text-anchor="middle">only if needed</text>
+    </svg>
+    </div>
+    <figcaption>Teal is the voice path, orange is the fast tool path. Everything except the four OpenAI boxes runs on the Echo, so no extra home server is required. The API key is the owner's own and stays in device settings.</figcaption>
+  </figure>
+</section>
+
+<section>
+  <h2>Audio front end</h2>
+  <figure>
+    <div class="scroll">
+    <svg viewBox="0 0 980 250" role="img" aria-label="Microphone signal chain in seven stages: microphones, echo cancel, beamformer, beam pick, noise suppression, gain and resample, uplink. Each stage has a tap feeding the audio lab. The wake engine branches off after beam pick.">
+      <text class="s" x="222" y="24">echo reference from playback</text>
+      <line class="w" x1="212" y1="14" x2="212" y2="50" marker-end="url(#a1)"/>
+      <line class="w" x1="484" y1="52" x2="484" y2="18" marker-end="url(#a1)"/>
+      <text class="s" x="494" y="24">to wake engine, 16 kHz</text>
+
+      <g>
+        <rect class="box" x="20" y="52" width="112" height="60" rx="5"/><text class="t" x="76" y="77" text-anchor="middle">Mics</text><text class="s" x="76" y="95" text-anchor="middle">7 ch raw</text>
+        <rect class="hot" x="156" y="52" width="112" height="60" rx="5"/><text class="t" x="212" y="77" text-anchor="middle">Echo cancel</text><text class="s" x="212" y="95" text-anchor="middle">per speech mic</text>
+        <rect class="box" x="292" y="52" width="112" height="60" rx="5"/><text class="t" x="348" y="77" text-anchor="middle">Beamformer</text><text class="s" x="348" y="95" text-anchor="middle">12 fixed beams</text>
+        <rect class="box" x="428" y="52" width="112" height="60" rx="5"/><text class="t" x="484" y="77" text-anchor="middle">Beam pick</text><text class="s" x="484" y="95" text-anchor="middle">talker lock</text>
+        <rect class="box" x="564" y="52" width="112" height="60" rx="5"/><text class="t" x="620" y="77" text-anchor="middle">Noise suppress</text><text class="s" x="620" y="95" text-anchor="middle">optional, A/B</text>
+        <rect class="box" x="700" y="52" width="112" height="60" rx="5"/><text class="t" x="756" y="77" text-anchor="middle">Gain + resample</text><text class="s" x="756" y="95" text-anchor="middle">16 to 24 kHz</text>
+        <rect class="hot" x="836" y="52" width="112" height="60" rx="5"/><text class="t" x="892" y="77" text-anchor="middle">Uplink</text><text class="s" x="892" y="95" text-anchor="middle">to GPT-Live</text>
+      </g>
+      <g>
+        <line class="w" x1="132" y1="82" x2="154" y2="82" marker-end="url(#a1)"/>
+        <line class="w" x1="268" y1="82" x2="290" y2="82" marker-end="url(#a1)"/>
+        <line class="w" x1="404" y1="82" x2="426" y2="82" marker-end="url(#a1)"/>
+        <line class="w" x1="540" y1="82" x2="562" y2="82" marker-end="url(#a1)"/>
+        <line class="w" x1="676" y1="82" x2="698" y2="82" marker-end="url(#a1)"/>
+        <line class="w" x1="812" y1="82" x2="834" y2="82" marker-end="url(#a1)"/>
+      </g>
+      <g>
+        <line class="grid" x1="76" y1="112" x2="76" y2="178"/><circle cx="76" cy="140" r="4" class="bar"/><text class="m" x="84" y="144">T0 raw</text>
+        <line class="grid" x1="212" y1="112" x2="212" y2="178"/><circle cx="212" cy="140" r="4" class="bar"/><text class="m" x="220" y="144">T1 echo-free</text>
+        <line class="grid" x1="348" y1="112" x2="348" y2="178"/><circle cx="348" cy="140" r="4" class="bar"/><text class="m" x="356" y="144">T2 beams</text>
+        <line class="grid" x1="484" y1="112" x2="484" y2="178"/><circle cx="484" cy="140" r="4" class="bar"/><text class="m" x="492" y="144">T3 picked</text>
+        <line class="grid" x1="620" y1="112" x2="620" y2="178"/><circle cx="620" cy="140" r="4" class="bar"/><text class="m" x="628" y="144">T4 denoised</text>
+        <line class="grid" x1="892" y1="112" x2="892" y2="178"/><circle cx="892" cy="140" r="4" class="bar"/><text class="m" x="900" y="144">T5 sent</text>
+      </g>
+      <rect class="box" x="20" y="178" width="928" height="44" rx="5"/>
+      <text class="t" x="484" y="198" text-anchor="middle">Tap bus</text>
+      <text class="s" x="484" y="214" text-anchor="middle">levels, spectrum bands and metrics to the audio lab · full audio only while a capture is running</text>
+    </svg>
+    </div>
+    <figcaption>One chain feeds both the wake engine and GPT-Live. Every stage exposes a tap, so a problem can be heard and measured at the stage that caused it.</figcaption>
+  </figure>
+  <div class="col" style="display:flex;flex-direction:column;gap:14px">
+    <h3>Echo cancellation decides whether full duplex is possible</h3>
+    <p>GPT-Live listens while it talks. If the speaker's own output leaks back up the microphones, it hears itself and cuts itself off. The existing canceller was built for wake-word detection during music, which is an easier target than clean double-talk. The plan treats duplex as three modes and ships whichever the measurements support:</p>
+    <ul>
+      <li><b>Half duplex.</b> Uplink muted with <code>session.input_audio.mute</code> while a reply plays. Barge-in by wake word or Action button only. Works on day one.</li>
+      <li><b>Gated duplex.</b> Uplink stays muted until a local voice detector on the echo-free signal fires, then unmutes and flushes playback. Needs moderate echo suppression.</li>
+      <li><b>Full duplex.</b> Uplink always open. Needs roughly 30 dB of echo suppression during double-talk at normal volume. That figure is a starting target to validate, not a measured requirement.</li>
+    </ul>
+    <p>Where to put the canceller matters on a quad Cortex-A53 in 32-bit mode. Cancelling on the four speech microphones before the beamformer is correct but costs four filters. Cancelling once on the picked beam is cheap but the filter has to re-converge every time the beam switches. Phase 0 measures the CPU cost of the first option before choosing.</p>
+    <h3>Noise suppression is a switch, tested against the model</h3>
+    <p>Speech models often cope better with slightly noisy audio than with heavily processed audio. The suppressor stays optional, and the audio lab compares GPT-Live's own transcript accuracy with it on and off using the same recorded clips.</p>
+    <h3>Sample rate</h3>
+    <p>The microphone chain is 16 kHz, but GPT-Live uses one format for both directions. Choosing 16 kHz would make the reply voice sound dull on the Echo's speaker. Recommendation: run the session at 24 kHz and upsample the uplink. Raw audio is 48 kB/s each way, about 64 kB/s after base64.</p>
+    <h3>Playback</h3>
+    <p>Reply audio goes through a short jitter buffer into the playback daemon as a voice stream, ducking music. The same samples feed the echo reference. Since the WebSocket gives no end-of-output event, the daemon counts samples played, treats an empty buffer plus no new deltas as the end of a reply, and on barge-in drops whatever is still queued.</p>
+  </div>
+</section>
+
+<section>
+  <h2>Session lifecycle and cost</h2>
+  <figure>
+    <div class="scroll">
+    <svg viewBox="0 0 980 190" role="img" aria-label="Session states: idle with only the local wake engine running, active after the wake word, standby after silence, and back to idle when the follow-up window ends.">
+      <rect class="box" x="20" y="36" width="210" height="70" rx="5"/>
+      <text class="t" x="125" y="62" text-anchor="middle">Idle</text>
+      <text class="s" x="125" y="79" text-anchor="middle">wake engine only, no connection</text>
+      <text class="m" x="125" y="96" text-anchor="middle">$0</text>
+
+      <rect class="hot" x="400" y="36" width="190" height="70" rx="5"/>
+      <text class="t" x="495" y="62" text-anchor="middle">Active</text>
+      <text class="s" x="495" y="79" text-anchor="middle">streaming both ways</text>
+      <text class="m" x="495" y="96" text-anchor="middle">$0.05 / min</text>
+
+      <rect class="box" x="770" y="36" width="190" height="70" rx="5"/>
+      <text class="t" x="865" y="62" text-anchor="middle">Standby</text>
+      <text class="s" x="865" y="79" text-anchor="middle">follow-up window</text>
+      <text class="m" x="865" y="96" text-anchor="middle">$0.02 / min</text>
+
+      <line class="wa" x1="230" y1="71" x2="398" y2="71" marker-end="url(#a2)"/>
+      <text class="s" x="314" y="56" text-anchor="middle">wake word or Action</text>
+      <text class="m" x="314" y="88" text-anchor="middle">session.start</text>
+      <line class="w" x1="590" y1="58" x2="768" y2="58" marker-end="url(#a1)"/>
+      <text class="s" x="680" y="48" text-anchor="middle">silence past idle timeout</text>
+      <line class="w" x1="770" y1="86" x2="592" y2="86" marker-end="url(#a1)"/>
+      <text class="s" x="680" y="102" text-anchor="middle">someone speaks</text>
+      <polyline class="w" points="865,106 865,150 125,150 125,108" marker-end="url(#a1)"/>
+      <text class="s" x="495" y="168" text-anchor="middle">no follow-up within the window: close the session, keep a text summary for the next one</text>
+    </svg>
+    </div>
+    <figcaption>The wake word gates the connection. A session held in standby all day would cost about $28.80 (1,440 minutes at $0.02), so the device closes it after a short follow-up window and reseeds the next session with saved text history.</figcaption>
+  </figure>
+  <p class="col">While idle, nothing leaves the device, which keeps the current privacy promise for everything except an active conversation. The privacy page and setup wizard need a plain statement that this mode streams microphone audio to OpenAI while the light ring shows a session is open.</p>
+</section>
+
+<section>
+  <h2>Fast delegation</h2>
+  <div class="col" style="display:flex;flex-direction:column;gap:14px">
+    <p>Two facts shape this. First, <code>session.delegation.created</code> carries no task text, so the delegate has to read the transcript stream anyway. Second, the Decisions API picks from a list but does not write arguments. So the delegate does not wait for GPT-Live. It starts work as the transcript arrives and holds the result until GPT-Live confirms it wants help.</p>
+    <ol>
+      <li><b>Speculate.</b> On each stable transcript segment, run three things at once: the existing on-device grammar (stop, volume, simple timers), a Decisions API call over the tool list plus <code>none</code> and <code>complex</code>, and a <code>gpt-6-luna</code> function call with the full tool schemas.</li>
+      <li><b>Resolve.</b> If the picked tool takes no arguments, the Decisions answer alone is enough. If it takes arguments, wait for Luna and require both to name the same tool. If they disagree, or Decisions says <code>complex</code>, hand over to <code>gpt-6.3-astra</code>. If Decisions says <code>none</code>, cancel the Luna call and let GPT-Live answer by itself.</li>
+      <li><b>Commit.</b> Read-only tools run as soon as they resolve. Tools that change something wait for <code>session.delegation.created</code>.</li>
+      <li><b>Report.</b> Send the raw result with <code>session.thinking.append</code> and a one-line spoken summary with <code>session.commentary.append</code>. Slow work sends quiet progress so GPT-Live can keep the conversation going.</li>
+    </ol>
+  </div>
+  <figure>
+    <div class="scroll">
+    <svg viewBox="0 0 980 330" role="img" aria-label="Latency budget from the moment the user stops speaking: local grammar finishes almost at once, the Decisions API by about 200 milliseconds, the Luna function call by about 600, the tool runs and the spoken result starts before the automatic acknowledgement at 800 milliseconds.">
+      <g>
+        <line class="grid" x1="200" y1="30" x2="200" y2="282"/><line class="grid" x1="323" y1="30" x2="323" y2="282"/><line class="grid" x1="447" y1="30" x2="447" y2="282"/><line class="grid" x1="570" y1="30" x2="570" y2="282"/><line class="grid" x1="817" y1="30" x2="817" y2="282"/><line class="grid" x1="940" y1="30" x2="940" y2="282"/>
+        <text class="m" x="200" y="300" text-anchor="middle">0</text><text class="m" x="323" y="300" text-anchor="middle">200</text><text class="m" x="447" y="300" text-anchor="middle">400</text><text class="m" x="570" y="300" text-anchor="middle">600</text><text class="m" x="693" y="300" text-anchor="middle">800</text><text class="m" x="817" y="300" text-anchor="middle">1000</text><text class="m" x="940" y="300" text-anchor="middle">1200 ms</text>
+        <text class="s" x="200" y="320" text-anchor="middle">user stops speaking</text>
+      </g>
+      <line class="wf" x1="693" y1="22" x2="693" y2="282" stroke-dasharray="6 4"/>
+      <text class="s ft" x="701" y="30">automatic "one moment" would start here</text>
+
+      <text x="188" y="59" text-anchor="end">Local grammar</text>
+      <rect class="bar" x="200" y="46" width="8" height="18" rx="2"/>
+      <text class="s" x="214" y="59">on device, no network</text>
+
+      <text x="188" y="99" text-anchor="end">Decisions API</text>
+      <rect class="barf" x="200" y="86" width="123" height="18" rx="2"/>
+      <text class="s" x="330" y="99">tool picked</text>
+
+      <text x="188" y="139" text-anchor="end">Luna function call</text>
+      <rect class="barf" x="200" y="126" width="370" height="18" rx="2"/>
+      <text class="s" x="577" y="139">arguments ready</text>
+
+      <text x="188" y="179" text-anchor="end">GPT-Live delegates</text>
+      <rect class="barm" x="354" y="166" width="154" height="18" rx="2"/>
+      <text class="s" x="515" y="179">commit signal, timing not yet measured</text>
+
+      <text x="188" y="219" text-anchor="end">Tool runs</text>
+      <rect class="bar" x="570" y="206" width="49" height="18" rx="2"/>
+
+      <text x="188" y="259" text-anchor="end">Spoken result</text>
+      <rect class="bar" x="619" y="246" width="321" height="18" rx="2" opacity="0.55"/>
+      <text class="s" x="611" y="259" text-anchor="end">commentary.append at about 680 ms</text>
+    </svg>
+    </div>
+    <figcaption>A target budget for a command with arguments, such as "set a timer for ten minutes". These are design targets, not measurements. The aim is to deliver the result before the acknowledgement delay (the docs' example is 800 ms), so the user hears the answer and not a filler phrase. Argument-free commands can resolve at the Decisions step.</figcaption>
+  </figure>
+  <div class="tw">
+  <table>
+    <thead><tr><th>Tool class</th><th>Examples</th><th>When it runs</th><th>Resolved by</th></tr></thead>
+    <tbody>
+      <tr><td>Local reflex</td><td>stop, cancel, volume up</td><td>At once, before any model call. This is today's behaviour and stays.</td><td><span class="pill a">grammar</span></td></tr>
+      <tr><td>Read-only</td><td>weather, time, timer list, Home Assistant state</td><td>Speculatively, as soon as resolved. Result is discarded if GPT-Live never delegates.</td><td><span class="pill f">Decisions</span> <span class="pill f">Luna</span></td></tr>
+      <tr><td>Reversible change</td><td>set timer, play radio, lights on</td><td>On <code>session.delegation.created</code>, and only when picker and argument writer agree.</td><td><span class="pill f">Decisions + Luna</span></td></tr>
+      <tr><td>Risky change</td><td>unlock door, delete all alarms</td><td>After GPT-Live reads back a confirmation and the user says yes.</td><td><span class="pill">Astra</span></td></tr>
+      <tr><td>Open-ended</td><td>multi-step requests, questions needing search</td><td>On delegation. Progress sent silently, answer spoken when ready.</td><td><span class="pill">Astra</span></td></tr>
+    </tbody>
+  </table>
+  </div>
+  <p class="col">Each tool is one registry entry: name, argument schema, class from the table above, whether it needs arguments, and a timeout. The Decisions candidate list and the Luna tool schemas are both generated from that registry, so they cannot drift apart.</p>
+</section>
+
+<section>
+  <h2>Audio lab</h2>
+  <p class="col">A new page in the control centre, built on the existing direction view. It only streams data while the page is open, so it costs nothing in normal use.</p>
+  <div class="lab">
+    <figure>
+      <svg id="polar" viewBox="0 0 260 270" role="img" aria-label="Mock-up of the beam view: twelve wedges around a circle, one per fixed beam, with the picked beam highlighted."></svg>
+      <figcaption>Mock-up with example data. Twelve beams, wedge length is speech-band energy, the highlighted wedge is the picked beam.</figcaption>
+    </figure>
+    <div class="tw">
+    <table>
+      <thead><tr><th>Panel</th><th>Shows</th><th>Answers</th></tr></thead>
+      <tbody>
+        <tr><td>Beams</td><td>Energy per beam, picked beam, a trail of recent picks</td><td>Is it locking on to the talker or chasing the TV?</td></tr>
+        <tr><td>Microphones</td><td>Level and clipping per capsule, channel mismatch</td><td>Is a capsule dead, blocked or far too hot?</td></tr>
+        <tr><td>Echo</td><td>Suppression in dB, estimated delay, double-talk flag, reference level</td><td>Is duplex safe at this volume?</td></tr>
+        <tr><td>Noise</td><td>Noise floor, signal-to-noise before and after, gain per band</td><td>Is the suppressor helping or eating speech?</td></tr>
+        <tr><td>Stages</td><td>Scrolling spectrogram for any two taps side by side, with listen</td><td>Which stage damaged the audio?</td></tr>
+        <tr><td>Turn timeline</td><td>Wake score, voice activity, session state, delegate steps with timings</td><td>Where did the time go on that slow reply?</td></tr>
+      </tbody>
+    </table>
+    </div>
+  </div>
+  <div class="col" style="display:flex;flex-direction:column;gap:14px">
+    <h3>Capture bundles and offline replay</h3>
+    <p>A capture records a few seconds of all raw channels, the echo reference, every tap, and the event log into one bundle on the device, which you download from the page. A host tool, in the same style as the existing <code>tools/wakeword</code> script, replays a bundle's raw channels through a host build of the same signal-processing code. That makes tuning repeatable: change a parameter, replay twenty saved clips, compare echo suppression, wake score and transcript accuracy.</p>
+    <p>Captures hold household audio, so they follow the near-miss clip rules already in 0.14.6: opt-in, listed on the Privacy page, playable and deletable there, and never uploaded.</p>
+    <h3>Transport</h3>
+    <p>One WebSocket from the web daemon carrying compact frames 10 to 20 times a second: levels, beam energies, echo and noise metrics, and about 32 spectrum bands per subscribed tap. Listening to a tap streams compressed audio for that tap only.</p>
+  </div>
+</section>
+
+<section>
+  <h2>Build order</h2>
+  <div class="tw">
+  <table>
+    <thead><tr><th>Phase</th><th>Work</th><th>Done when</th></tr></thead>
+    <tbody>
+      <tr><td>0. Measure</td><td>Read the hidden GPT-Live code in LibreEcho-UI. From a device, time the Decisions API, Luna, <code>chat-latest</code> and Astra, and how long after speech ends <code>session.delegation.created</code> arrives. Measure current echo suppression and the CPU cost of four cancellers.</td><td>A table of real numbers replaces every target on this page.</td></tr>
+      <tr><td>1. Talk</td><td>Live session daemon: wake-gated session, 24 kHz both ways, playback tracking, half duplex, light ring states, cost guard.</td><td>A conversation works end to end on both Echo models.</td></tr>
+      <tr><td>2. See</td><td>Tap bus, audio lab page, capture bundles, host replay tool.</td><td>A recorded clip replays on a laptop with matching output.</td></tr>
+      <tr><td>3. Interrupt</td><td>Tune echo cancellation with the lab. Enable gated duplex, then full duplex if the numbers allow.</td><td>You can talk over a reply at normal volume and it stops without cutting itself off.</td></tr>
+      <tr><td>4. Act</td><td>Tool registry, delegate with grammar, Decisions and Luna race, commit gate, timers, media, weather.</td><td>Common commands finish inside the acknowledgement delay in the turn timeline.</td></tr>
+      <tr><td>5. Extend</td><td>Astra tier, Home Assistant tools, confirmations for risky actions, session reseeding.</td><td>Multi-step requests complete with spoken progress.</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <p class="col">Phase 2 comes before duplex and delegation on purpose. Both are tuning problems, and tuning without the lab means guessing.</p>
+  <h3>Where the work lands</h3>
+  <div class="tw">
+  <table>
+    <thead><tr><th>Repository</th><th>Owns</th></tr></thead>
+    <tbody>
+      <tr><td>LibreEcho-UI</td><td>Live session daemon, delegate, tool registry, tap bus, audio lab page and API. Nearly all of the work.</td></tr>
+      <tr><td>LibreEcho-Linux</td><td>Only if phase 0 finds the raw channels or the playback reference are not exposed cleanly.</td></tr>
+      <tr><td>LibreEcho (this repo)</td><td>This plan under <code>docs/plans</code>, the host replay tool, privacy page update, release note. Ships as a feature release, off by default and marked experimental.</td></tr>
+    </tbody>
+  </table>
+  </div>
+</section>
+
+<section>
+  <h2>Decisions for you</h2>
+  <div class="tw">
+  <table>
+    <thead><tr><th>Question</th><th>Recommendation</th><th>Alternative</th></tr></thead>
+    <tbody>
+      <tr><td>Where the delegate runs</td><td>On the Echo. It is only network calls and keeps the single-box setup.</td><td>A home server: easier to iterate on, but a second thing to keep running.</td></tr>
+      <tr><td>Session rate</td><td>24 kHz, for reply voice quality.</td><td>16 kHz: half the bandwidth, no resampling, duller voice.</td></tr>
+      <tr><td>Connection policy</td><td>Wake-gated with a follow-up window of 20 to 30 seconds.</td><td>Always in standby: no wake word needed, about $29 a day.</td></tr>
+      <tr><td>Side effects before GPT-Live delegates</td><td>No. Wait for the commit signal, except local reflexes.</td><td>Yes for reversible tools: faster, but risks acting when GPT-Live meant to ask a question.</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <h3>Risks</h3>
+  <ul class="col">
+    <li>Echo suppression may not reach full-duplex quality on this speaker and enclosure. Gated duplex is the planned fallback.</li>
+    <li>If GPT-Live signals delegation late, the commit gate, not the models, sets the floor on latency. Phase 0 measures this first.</li>
+    <li>The Decisions API facts here are second-hand. Its limits on candidate count and its availability need checking against OpenAI's own reference before phase 4.</li>
+    <li>There is no session resume. A Wi-Fi drop mid-conversation means a new session seeded from saved text.</li>
+    <li>Several GPT-Live field names here (<code>wake_policy</code>, <code>idle_timeout_s</code>, <code>acknowledgement_delay_ms</code>) came from summarised parts of long doc pages and should be confirmed against the reference.</li>
+  </ul>
+</section>
+
+<section>
+  <h2>Sources</h2>
+  <ul class="col">
+    <li><a href="https://developers.openai.com/api/docs/guides/live">GPT-Live guide</a>, with its delegation, WebSocket and conversation pages</li>
+    <li><a href="https://openai.com/index/introducing-gpt-live-1-in-the-api/">Introducing GPT-Live-1 in the API</a></li>
+    <li><a href="https://developers.openai.com/api/docs/models/gpt-6-astra">GPT-6 Astra model page</a> and <a href="https://developers.openai.com/api/docs/models/chat-latest">chat-latest model page</a></li>
+    <li>Decisions API coverage: <a href="https://thenewstack.io/openai-decision-api-luna/">The New Stack</a>, <a href="https://www.stackone.com/blog/openai-decisions-api/">StackOne</a>, <a href="https://towardsdatascience.com/a-practical-guide-to-openais-new-decisions-api/">Towards Data Science</a></li>
+    <li>This repository: release notes 0.14.0, 0.14.4 and 0.14.6, <code>docs/wake-word-training.md</code>, <code>docs/without-home-assistant.md</code>, <code>docs/privacy.md</code></li>
+  </ul>
+</section>
+
+</main>
+<script>
+(function(){
+  var svg=document.getElementById('polar'),NS='http://www.w3.org/2000/svg',cx=130,cy=130;
+  var e=[0.22,0.35,0.92,0.48,0.2,0.15,0.12,0.18,0.3,0.16,0.14,0.18],pick=2;
+  function el(n,a){var x=document.createElementNS(NS,n);for(var k in a)x.setAttribute(k,a[k]);svg.appendChild(x);return x}
+  function pt(r,deg){var t=(deg-90)*Math.PI/180;return [cx+r*Math.cos(t),cy+r*Math.sin(t)]}
+  [40,70,100].forEach(function(r){el('circle',{cx:cx,cy:cy,r:r,fill:'none','class':'grid'})});
+  e.forEach(function(v,i){
+    var r=22+78*v,a0=i*30-13,a1=i*30+13,p0=pt(r,a0),p1=pt(r,a1),q0=pt(18,a0),q1=pt(18,a1);
+    el('path',{d:'M'+q0[0].toFixed(1)+' '+q0[1].toFixed(1)+'L'+p0[0].toFixed(1)+' '+p0[1].toFixed(1)+'A'+r+' '+r+' 0 0 1 '+p1[0].toFixed(1)+' '+p1[1].toFixed(1)+'L'+q1[0].toFixed(1)+' '+q1[1].toFixed(1)+'Z','class':i===pick?'barf':'bar',opacity:i===pick?1:0.5});
+    var l=pt(114,i*30),t=el('text',{x:l[0].toFixed(1),y:(l[1]+4).toFixed(1),'text-anchor':'middle','class':'m'});t.textContent=i*30+'°';
+  });
+  var c=el('text',{x:cx,y:262,'text-anchor':'middle','class':'s'});c.textContent='picked beam 60°, talker locked';
+})();
+</script>
+</body>
+</html>

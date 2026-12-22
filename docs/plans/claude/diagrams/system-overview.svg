@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 520" width="980" height="520" role="img" aria-label="System overview: on the Echo, microphones feed an audio front end, which feeds the wake engine and the Live session daemon. The daemon streams audio to GPT-Live and passes transcripts and delegation events to an on-device delegate, which races the Decisions API, a Luna function call and Astra, then runs tools on the device.">
+<style>
+text{font-family:'IBM Plex Sans',Helvetica,Arial,sans-serif;fill:#16242c;font-size:12.5px}
+.t{font-weight:600;font-size:13.5px}.s{fill:#56666f;font-size:11.5px}
+.m{font-family:'IBM Plex Mono',Menlo,monospace;font-size:11px;fill:#56666f}
+.box{fill:#fff;stroke:#16242c;stroke-width:1.3}.zone{fill:none;stroke:#c9d2d7;stroke-width:1.3;stroke-dasharray:5 4}
+.hot{fill:#d8eef1;stroke:#0a7f8f;stroke-width:1.6}.race{fill:#fbe9d3;stroke:#b3590a;stroke-width:1.6}
+.w{stroke:#16242c;stroke-width:1.3;fill:none}.wa{stroke:#0a7f8f;stroke-width:1.6;fill:none}.wf{stroke:#b3590a;stroke-width:1.6;fill:none}
+.grid{stroke:#c9d2d7;stroke-width:1;fill:none}.ah{fill:#16242c}.aha{fill:#0a7f8f}.ahf{fill:#b3590a}
+.bar{fill:#0a7f8f}.barf{fill:#b3590a}.barm{fill:#c9d2d7}.ft{fill:#b3590a}.at{fill:#0a7f8f}
+</style>
+<defs>
+        <marker id="a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="ah"/></marker>
+        <marker id="a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="aha"/></marker>
+        <marker id="a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="ahf"/></marker>
+      </defs>
+<rect width="100%" height="100%" fill="#ffffff"/>
+<rect class="zone" x="16" y="16" width="540" height="488" rx="8"/>
+      <text class="s" x="30" y="38">Echo, on device</text>
+      <rect class="zone" x="676" y="16" width="288" height="488" rx="8"/>
+      <text class="s" x="690" y="38">OpenAI</text>
+
+      <rect class="box" x="36" y="64" width="110" height="52" rx="5"/>
+      <text class="t" x="91" y="86" text-anchor="middle">Mic array</text>
+      <text class="s" x="91" y="103" text-anchor="middle">7 channels</text>
+
+      <rect class="hot" x="186" y="64" width="160" height="52" rx="5"/>
+      <text class="t" x="266" y="86" text-anchor="middle">Audio front end</text>
+      <text class="s" x="266" y="103" text-anchor="middle">echo cancel · beams · NS</text>
+
+      <rect class="box" x="386" y="64" width="150" height="52" rx="5"/>
+      <text class="t" x="461" y="86" text-anchor="middle">Wake engine</text>
+      <text class="s" x="461" y="103" text-anchor="middle">openWakeWord, local</text>
+
+      <line class="w" x1="146" y1="90" x2="184" y2="90" marker-end="url(#a1)"/>
+      <line class="w" x1="346" y1="90" x2="384" y2="90" marker-end="url(#a1)"/>
+
+      <rect class="box" x="36" y="184" width="140" height="60" rx="5"/>
+      <text class="t" x="106" y="210" text-anchor="middle">Playback</text>
+      <text class="s" x="106" y="227" text-anchor="middle">audiod · speaker</text>
+
+      <rect class="hot" x="226" y="184" width="310" height="60" rx="5"/>
+      <text class="t" x="381" y="210" text-anchor="middle">Live session daemon</text>
+      <text class="s" x="381" y="227" text-anchor="middle">WebSocket, session state, playback tracking</text>
+
+      <polyline class="w" points="106,184 106,150 216,150 216,118" marker-end="url(#a1)"/>
+      <text class="s" x="112" y="168">echo reference</text>
+      <line class="wa" x1="266" y1="116" x2="266" y2="182" marker-end="url(#a2)"/>
+      <text class="s" x="273" y="172">clean speech</text>
+      <line class="w" x1="461" y1="116" x2="461" y2="182" marker-end="url(#a1)"/>
+      <text class="s" x="468" y="150">opens</text>
+      <text class="s" x="468" y="164">session</text>
+      <line class="wa" x1="226" y1="214" x2="178" y2="214" marker-end="url(#a2)"/>
+      <text class="s" x="201" y="204" text-anchor="middle">reply</text>
+
+      <rect class="race" x="226" y="320" width="310" height="60" rx="5"/>
+      <text class="t" x="381" y="346" text-anchor="middle">Delegate</text>
+      <text class="s" x="381" y="363" text-anchor="middle">speculative race, commit gate</text>
+
+      <line class="w" x1="330" y1="244" x2="330" y2="318" marker-end="url(#a1)"/>
+      <text class="s" x="322" y="276" text-anchor="end">transcripts,</text>
+      <text class="s" x="322" y="290" text-anchor="end">delegation.created</text>
+      <line class="wf" x1="432" y1="320" x2="432" y2="246" marker-end="url(#a3)"/>
+      <text class="s" x="440" y="276">commentary,</text>
+      <text class="s" x="440" y="290">thinking</text>
+
+      <rect class="box" x="36" y="424" width="500" height="60" rx="5"/>
+      <text class="t" x="286" y="450" text-anchor="middle">Tool registry</text>
+      <text class="s" x="286" y="467" text-anchor="middle">timers and alarms · radio and volume · weather · clock · Home Assistant</text>
+      <line class="wf" x1="381" y1="380" x2="381" y2="422" marker-end="url(#a3)"/>
+      <text class="s" x="389" y="406">runs tool</text>
+
+      <rect class="hot" x="692" y="184" width="256" height="60" rx="5"/>
+      <text class="t" x="820" y="210" text-anchor="middle">GPT-Live</text>
+      <text class="s" x="820" y="227" text-anchor="middle">gpt-live-1.2 · hears and speaks</text>
+      <line class="wa" x1="536" y1="204" x2="690" y2="204" marker-end="url(#a2)"/>
+      <text class="s" x="614" y="196" text-anchor="middle">audio up</text>
+      <line class="wa" x1="692" y1="228" x2="538" y2="228" marker-end="url(#a2)"/>
+      <text class="s" x="614" y="244" text-anchor="middle">audio + events down</text>
+
+      <rect class="race" x="692" y="300" width="256" height="44" rx="5"/>
+      <text class="t" x="820" y="320" text-anchor="middle">Decisions API</text>
+      <text class="s" x="820" y="335" text-anchor="middle">picks the tool</text>
+      <rect class="race" x="692" y="356" width="256" height="44" rx="5"/>
+      <text class="t" x="820" y="376" text-anchor="middle">gpt-6-luna function call</text>
+      <text class="s" x="820" y="391" text-anchor="middle">writes the arguments</text>
+      <rect class="box" x="692" y="412" width="256" height="44" rx="5"/>
+      <text class="t" x="820" y="432" text-anchor="middle">gpt-6.3-astra</text>
+      <text class="s" x="820" y="447" text-anchor="middle">multi-step and open questions</text>
+
+      <line class="wf" x1="536" y1="340" x2="690" y2="323" marker-end="url(#a3)"/>
+      <line class="wf" x1="536" y1="352" x2="690" y2="377" marker-end="url(#a3)"/>
+      <line class="w" x1="536" y1="364" x2="690" y2="432" marker-end="url(#a1)"/>
+      <text class="s ft" x="614" y="310" text-anchor="middle">raced together</text>
+      <text class="s" x="604" y="424" text-anchor="middle">only if needed</text>
+</svg>

@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 250" width="980" height="250" role="img" aria-label="Microphone signal chain in seven stages: microphones, echo cancel, beamformer, beam pick, noise suppression, gain and resample, uplink. Each stage has a tap feeding the audio lab. The wake engine branches off after beam pick.">
+<style>
+text{font-family:'IBM Plex Sans',Helvetica,Arial,sans-serif;fill:#16242c;font-size:12.5px}
+.t{font-weight:600;font-size:13.5px}.s{fill:#56666f;font-size:11.5px}
+.m{font-family:'IBM Plex Mono',Menlo,monospace;font-size:11px;fill:#56666f}
+.box{fill:#fff;stroke:#16242c;stroke-width:1.3}.zone{fill:none;stroke:#c9d2d7;stroke-width:1.3;stroke-dasharray:5 4}
+.hot{fill:#d8eef1;stroke:#0a7f8f;stroke-width:1.6}.race{fill:#fbe9d3;stroke:#b3590a;stroke-width:1.6}
+.w{stroke:#16242c;stroke-width:1.3;fill:none}.wa{stroke:#0a7f8f;stroke-width:1.6;fill:none}.wf{stroke:#b3590a;stroke-width:1.6;fill:none}
+.grid{stroke:#c9d2d7;stroke-width:1;fill:none}.ah{fill:#16242c}.aha{fill:#0a7f8f}.ahf{fill:#b3590a}
+.bar{fill:#0a7f8f}.barf{fill:#b3590a}.barm{fill:#c9d2d7}.ft{fill:#b3590a}.at{fill:#0a7f8f}
+</style>
+<defs>
+        <marker id="a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="ah"/></marker>
+        <marker id="a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="aha"/></marker>
+        <marker id="a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="ahf"/></marker>
+      </defs>
+<rect width="100%" height="100%" fill="#ffffff"/>
+<text class="s" x="222" y="24">echo reference from playback</text>
+      <line class="w" x1="212" y1="14" x2="212" y2="50" marker-end="url(#a1)"/>
+      <line class="w" x1="484" y1="52" x2="484" y2="18" marker-end="url(#a1)"/>
+      <text class="s" x="494" y="24">to wake engine, 16 kHz</text>
+
+      <g>
+        <rect class="box" x="20" y="52" width="112" height="60" rx="5"/><text class="t" x="76" y="77" text-anchor="middle">Mics</text><text class="s" x="76" y="95" text-anchor="middle">7 ch raw</text>
+        <rect class="hot" x="156" y="52" width="112" height="60" rx="5"/><text class="t" x="212" y="77" text-anchor="middle">Echo cancel</text><text class="s" x="212" y="95" text-anchor="middle">per speech mic</text>
+        <rect class="box" x="292" y="52" width="112" height="60" rx="5"/><text class="t" x="348" y="77" text-anchor="middle">Beamformer</text><text class="s" x="348" y="95" text-anchor="middle">12 fixed beams</text>
+        <rect class="box" x="428" y="52" width="112" height="60" rx="5"/><text class="t" x="484" y="77" text-anchor="middle">Beam pick</text><text class="s" x="484" y="95" text-anchor="middle">talker lock</text>
+        <rect class="box" x="564" y="52" width="112" height="60" rx="5"/><text class="t" x="620" y="77" text-anchor="middle">Noise suppress</text><text class="s" x="620" y="95" text-anchor="middle">optional, A/B</text>
+        <rect class="box" x="700" y="52" width="112" height="60" rx="5"/><text class="t" x="756" y="77" text-anchor="middle">Gain + resample</text><text class="s" x="756" y="95" text-anchor="middle">16 to 24 kHz</text>
+        <rect class="hot" x="836" y="52" width="112" height="60" rx="5"/><text class="t" x="892" y="77" text-anchor="middle">Uplink</text><text class="s" x="892" y="95" text-anchor="middle">to GPT-Live</text>
+      </g>
+      <g>
+        <line class="w" x1="132" y1="82" x2="154" y2="82" marker-end="url(#a1)"/>
+        <line class="w" x1="268" y1="82" x2="290" y2="82" marker-end="url(#a1)"/>
+        <line class="w" x1="404" y1="82" x2="426" y2="82" marker-end="url(#a1)"/>
+        <line class="w" x1="540" y1="82" x2="562" y2="82" marker-end="url(#a1)"/>
+        <line class="w" x1="676" y1="82" x2="698" y2="82" marker-end="url(#a1)"/>
+        <line class="w" x1="812" y1="82" x2="834" y2="82" marker-end="url(#a1)"/>
+      </g>
+      <g>
+        <line class="grid" x1="76" y1="112" x2="76" y2="178"/><circle cx="76" cy="140" r="4" class="bar"/><text class="m" x="84" y="144">T0 raw</text>
+        <line class="grid" x1="212" y1="112" x2="212" y2="178"/><circle cx="212" cy="140" r="4" class="bar"/><text class="m" x="220" y="144">T1 echo-free</text>
+        <line class="grid" x1="348" y1="112" x2="348" y2="178"/><circle cx="348" cy="140" r="4" class="bar"/><text class="m" x="356" y="144">T2 beams</text>
+        <line class="grid" x1="484" y1="112" x2="484" y2="178"/><circle cx="484" cy="140" r="4" class="bar"/><text class="m" x="492" y="144">T3 picked</text>
+        <line class="grid" x1="620" y1="112" x2="620" y2="178"/><circle cx="620" cy="140" r="4" class="bar"/><text class="m" x="628" y="144">T4 denoised</text>
+        <line class="grid" x1="892" y1="112" x2="892" y2="178"/><circle cx="892" cy="140" r="4" class="bar"/><text class="m" x="900" y="144">T5 sent</text>
+      </g>
+      <rect class="box" x="20" y="178" width="928" height="44" rx="5"/>
+      <text class="t" x="484" y="198" text-anchor="middle">Tap bus</text>
+      <text class="s" x="484" y="214" text-anchor="middle">levels, spectrum bands and metrics to the audio lab · full audio only while a capture is running</text>
+</svg>
