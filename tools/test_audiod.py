@@ -15,6 +15,7 @@ import unittest
 import numpy as np
 
 from tools.audiod import client as source_client, scene
+from tools.audiod.eval import compare
 
 SOURCE = Path(__file__).resolve().parent / 'audiod'
 RATE = scene.RATE
@@ -31,6 +32,32 @@ def invoke(*args, success=True):
 def sdr(clean, actual):
     projected = clean * (clean @ actual) / (clean @ clean)
     return 10 * np.log10(np.sum(projected**2) / np.sum((actual-projected)**2))
+
+
+class Evaluation(unittest.TestCase):
+    def test_level_changes_are_not_noise_reduction(self):
+        rng = np.random.default_rng(53)
+        voice, noise = rng.standard_normal((2, 16000))
+        mix = voice+noise
+        quiet = compare.score(voice, mix, .25*mix, .25*voice)
+        self.assertAlmostEqual(quiet['snr_gain'], 0)
+        self.assertAlmostEqual(quiet['sdr_gain'], 0)
+        clean = compare.score(voice, mix, voice+.5*noise, voice)
+        self.assertAlmostEqual(clean['snr_gain'], 6.0206, places=4)
+        # Time distortion can leave power SNR intact while hurting similarity.
+        shifted = np.roll(voice, 80)
+        delayed = compare.score(voice, mix, shifted+noise, shifted)
+        self.assertAlmostEqual(delayed['snr_gain'], 0)
+        self.assertLess(delayed['sdr_gain'], -10)
+
+    def test_direction_matching_is_circular_and_one_to_one(self):
+        truth = np.array([[359, 5, 201]])
+        tracks = np.array([[[1., 1.], [2., 210.], [0., 5.], [3., 55.]]])
+        slots, distance = compare.match(truth, tracks)
+        self.assertEqual(len(set(slots[0])), 3)
+        self.assertEqual((distance <= 20).sum(), 2)
+        self.assertEqual(distance[0, 0], 2)
+        self.assertEqual(distance[0, 2], 9)
 
 
 class Audiod(unittest.TestCase):

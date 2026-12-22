@@ -237,6 +237,10 @@ block. Reconnecting starts fresh. Use Ctrl-C to stop.
 
 ## Build and validation
 
+The [paired speech benchmark](eval/README.md) compares both tracking
+implementations on identical recordings. See the [results](eval/RESULTS.md)
+for voice-to-noise gains, speech distortion and direction accuracy.
+
 `make test` runs `python3 -B -m unittest tools.test_audiod -v` from the
 repository root. It uses a fake tinycap, a temporary Unix status socket and
 generated wavefronts. No microphone access is needed. For a standalone
