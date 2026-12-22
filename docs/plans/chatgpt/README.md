@@ -14,8 +14,8 @@ mid-sentence. No audio from that turn may reappear after unmute.
 
 | Phase | Deliverable | How we check it |
 | --- | --- | --- |
-| 1. Audio and sessions | C++ session loop in `agentd`, wake or Action, directional pre-roll, live audio, mute and ring feedback. Everything stays local. | Check the first sample, history-to-live handoff, wrong or expired capture IDs, privacy breaks, shutdown and recovery. No key required. |
-| 2. Conversation | Connect to GPT-Live with WebRTC. Send the selected audio, handle session events, play replies through `audiod` and keep a continuous conversation. | Ask a question, then ask a related question without another wake. Test broken connections, invalid credentials and bounded queues. |
+| 1. Audio and sessions | C++ session loop in `agentd`, wake or Action, directional pre-roll, live audio, mute and ring feedback. Everything stays local. | Check the first sample, history-to-live handoff, silent frames, capture loss, wrong or expired capture IDs, privacy breaks, shutdown and recovery. No key required. |
+| 2. Conversation | Stream the selected audio over WebRTC. GPT-Live handles speech detection and turn-taking. Play replies through `audiod`. | Ask a related question without another wake. Test first-wake silence, idle disconnect, broken connections, invalid credentials and bounded queues. |
 | 3. Conversation quality | Echo cancellation, full duplex, barge-in, latency optimisation and speaker tracking throughout playback. | Talk over the reply at several volumes. Measure time to silence, false interruptions, lost words and drift towards a TV. |
 | 4. Basic delegation | Let GPT-Live ask a more capable model for help. Pass the relevant transcript and context and return the result for speech. | Interrupt or revise a question while the model is working. Ignore stale answers. No device or external tool calls. |
 | 5. Read-only tools | Add a typed tool registry. Use preconfigured Decisions calls on the transcript, local permission checks and verified read-only results. | Ask “How many timers are running?” Compare the spoken answer with the Dot's timer service. |
@@ -28,13 +28,13 @@ and live API acceptance establish different things.
 
 ```mermaid
 flowchart LR
-    M["micd · one capture, history and beams"] --> W["waked · local detection"]
+    M["micd · one capture, history and beams"] --> W["waked · local wake word"]
     W -->|"wake, sample clock and bearing"| A["agentd · C++ conversation session"]
     M -->|"selected mono audio"| A
     W --> R["ringd · wake direction"]
     A --> L["ledd · listening feedback"]
     R --> L
-    A <-->|"Phase 2 · WebRTC"| G["GPT-Live"]
+    A <-->|"Phase 2 · WebRTC"| G["GPT-Live · speech detection and turn-taking"]
     A --> P["audiod · reply playback"]
     P -.->|"Phase 3 · echo reference"| M
     A <-->|"Phase 4 · question and answer"| D["Smarter model"]
@@ -91,23 +91,48 @@ stateDiagram-v2
     Idle --> Connecting: Local wake or Action
     Connecting --> Active: Audio ready and transport ready when required
     Connecting --> Idle: Setup failure or timeout
-    Active --> Idle: Stop, inactivity, session cap or disconnect
+    Active --> Idle: Stop, session cap, capture loss or disconnect
+    Active --> Idle: Phase 2 idle close after playback and pending work finish
     Idle --> Muted: Privacy switch
     Connecting --> Muted: Privacy switch
     Active --> Muted: Privacy switch
     Muted --> Idle: Fresh capture after unmute
 ```
 
-Listening, thinking and speaking can overlap within **Active**. Continue
-the same conversation until inactivity, explicit stop or a session limit.
-Phase 1 uses a 20-second local energy timeout and a two-minute safety cap.
-In Phase 2 count pending responses and playback as activity. Start a fresh
-session after failure. Never replay interrupted requests.
+Listening, thinking and speaking can overlap within **Active**. The C++
+session loop performs no local voice activity detection (VAD). Every
+complete 16 ms frame counts as live capture, including silence. End the
+session after 1.2 seconds without a complete frame or two minutes total.
+Phase 1 has no speech-based timeout. Start a fresh session after failure.
+Never replay interrupted requests.
 
 Mute is enforced at capture. A closed stream invalidates the current turn
 and clears buffered audio. Once WebRTC is present, also close media and
 control channels, stop playback and invalidate pending work on mute. Keep
 physical controls and already-running timers independent of connectivity.
+
+### Phase 2 speech and inactivity
+
+After a local wake or Action press, stream the selected microphone track
+continuously, including pauses. [GPT-Live decides when to speak](https://developers.openai.com/api/docs/guides/live-migration).
+Do not gate audio by volume, commit turns manually or wait for per-utterance
+speech events. Drive speaking feedback from actual playback.
+
+Use [GPT-Live standby](https://developers.openai.com/api/docs/guides/live-conversations#managing-idle-sessions)
+with `session.wake_policy.type = "speech"`, the default VAD threshold
+of 0.5 and `session.idle_timeout_s = 20`. Enable these session events on
+the WebRTC data channel.
+
+* `session.resumed` means inference is ready. Cancel the local first-speech
+  deadline and any pending idle close. If the first resume never arrives,
+  close after a bounded wait so an accidental wake cannot stream indefinitely.
+* `session.paused` means 20 seconds elapsed without an input or output
+  transcript. Close the session once playback drains and pending work
+  finishes, provided it is still paused. Standby keeps sending microphone
+  audio, so disconnect WebRTC before returning to local **Idle**.
+
+Test resumption during playback drain and verify zero microphone traffic
+after disconnect. Keep the local capture watchdog and session cap in force.
 
 ## Credentials and transport
 
@@ -134,9 +159,9 @@ Provisioning and cloud traffic start in Phase 2.
 
 ## Conversation quality and delegation
 
-Start with gated input during playback. In Phase 3 send the final playback
-mix back as the echo reference. Test speech detection during playback
-before enabling continuous duplex. Stop queued output locally on
+In Phase 3 send the final playback mix back as the echo reference. Verify
+full duplex by testing that GPT-Live hears interruptions and ignores the
+Dot's own voice during playback. Stop queued output locally on
 interruption, invalidate the old reply ID and reject late media. Measure
 the delay until the speaker actually goes quiet. Aim for p95 under 150 ms.
 
