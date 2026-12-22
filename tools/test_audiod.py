@@ -1,5 +1,7 @@
 """Exercise native audiod with generated wavefronts and a fake capture device."""
 import base64
+from contextlib import contextmanager
+import io
 import json
 from pathlib import Path
 import socket
@@ -12,7 +14,7 @@ import unittest
 
 import numpy as np
 
-from tools.audiod import scene
+from tools.audiod import client as source_client, scene
 
 SOURCE = Path(__file__).resolve().parent / 'audiod'
 RATE = scene.RATE
@@ -246,18 +248,11 @@ for i in range(0, len(data), 1723):
             invoke(*cmd, success=False)
             self.assertFalse(self.out.exists())
 
-    def test_stream_on_demand(self):
-        self.device()
-        self.source.write_bytes(self.raw.read_bytes()[:3*RATE*27])
-        frames = self.replay('--keyword', self.word, raw=self.source)
-        locked = np.repeat([f['lock'] >= 0 for f in frames], HOP)[:3*RATE]
-        self.assertTrue(locked.any())
-        expected = np.where(locked, scene.load(self.out / 'target.wav'),
-                            scene.load(self.out / 'mix.wav'))
+    @contextmanager
+    def serving(self, *options):
         path = self.work / 'mic.sock'
         with subprocess.Popen([self.mock, 'serve', '--socket', path, '--tinycap', self.fake,
-                               '--keyword', self.word],
-                              stderr=subprocess.PIPE) as proc:
+                               *options], stderr=subprocess.PIPE) as proc:
             try:
                 for _ in range(200):
                     if path.exists() or proc.poll() is not None:
@@ -265,17 +260,7 @@ for i in range(0, len(data), 1723):
                     time.sleep(.01)
                 self.assertTrue(path.exists())
                 self.assertFalse(self.log.exists())
-                with socket.socket(socket.AF_UNIX) as client:
-                    client.settimeout(3)
-                    client.connect(str(path))
-                    client.sendall(b'{"v":1,"id":1,"cmd":"stream_mono","args":{}}\n')
-                    with client.makefile('rb') as stream:
-                        header = json.loads(stream.readline())
-                        self.assertEqual(header['data']['format'], 'pcm_s16_le')
-                        samples = np.frombuffer(stream.read(), '<i2')
-                        # No flush in live mode. Only complete windows can be emitted.
-                        n = (len(expected)//HOP-1)*HOP
-                        np.testing.assert_array_equal(samples, expected[:n]*32768)
+                yield path
             finally:
                 proc.terminate()
                 try:
@@ -287,3 +272,118 @@ for i in range(0, len(data), 1723):
             self.assertEqual(proc.returncode, 0, proc.stderr.read())
         self.assertFalse(path.exists())
         self.assertFalse(list(self.work.glob('*.wav')))
+
+    def check_lifecycle(self, messages):
+        active, seen, blocks = set(), set(), []
+        for message in messages:
+            self.assertEqual(message['sample'], len(blocks)*HOP)
+            if message['type'] == 'source_added':
+                self.assertNotIn(message['id'], seen)
+                active.add(message['id'])
+                seen.add(message['id'])
+            elif message['type'] == 'source_removed':
+                self.assertIn(message['id'], active)
+                active.remove(message['id'])
+            else:
+                self.assertEqual(message['type'], 'audio')
+                ids = [s['id'] for s in message['sources']]
+                self.assertCountEqual(ids, active)
+                blocks.append(message)
+        self.assertFalse(active)
+        return blocks
+
+    def test_stream_on_demand(self):
+        self.device()
+        raw = bytearray(self.raw.read_bytes())
+        # Preserve all nine lanes, including bytes the DSP never uses and
+        # newline characters that must not be interpreted as JSON boundaries.
+        raw[::3] = b'\n' * (len(raw)//3)
+        self.source.write_bytes(raw)
+        frames = self.replay('--keyword', self.word, raw=self.source)
+        with self.serving('--keyword', self.word) as path:
+            with source_client.subscribe(path) as messages:
+                blocks = self.check_lifecycle(list(messages))
+        # The final hop needs lookahead and must not be flushed on capture loss.
+        self.assertEqual(len(blocks), len(raw)//(HOP*27)-1)
+        self.assertEqual(b''.join(b['raw'] for b in blocks), raw[:len(blocks)*HOP*27])
+        self.assertEqual(max(len(b['sources']) for b in blocks), 3)
+        self.assertFalse(blocks[0]['sources'])
+        outputs = [(self.out / f'source-{i}.wav').read_bytes()[44:] for i in (1, 2, 3)]
+        target = (self.out / 'target.wav').read_bytes()[44:]
+        locked = set()
+        for block, frame in zip(blocks, frames):
+            begin = block['sample'] * 2
+            end = begin + HOP * 2
+            expected = {t['id']: (slot, t['deg']) for slot, t in enumerate(frame['tracks'])
+                        if t['deg'] >= 0}
+            self.assertCountEqual([s['id'] for s in block['sources']], expected.keys())
+            for source in block['sources']:
+                slot, bearing = expected[source['id']]
+                self.assertEqual(source['azimuth_deg'], bearing)
+                self.assertEqual(source['pcm'], outputs[slot][begin:end])
+                if slot == frame['lock']:
+                    self.assertEqual(source['pcm'], target[begin:end])
+                    locked.add(source['id'])
+        self.assertEqual(len(locked), 1)
+
+    def test_stream_slot_reuse_and_reconnect(self):
+        self.device()
+        sound = scene.tone(.6, 139, 1.65)*.06
+        signal = np.zeros(4*RATE)
+        signal[:len(sound)] = sound
+        signal[2*RATE:2*RATE+len(sound)] = sound
+        self.source.write_bytes(scene.pack(scene.project([(signal, 40)])))
+        with self.serving() as path:
+            # A stock mono consumer must never be handed multiplexed audio.
+            with socket.socket(socket.AF_UNIX) as peer:
+                peer.settimeout(2)
+                peer.connect(str(path))
+                peer.sendall(b'{"v":1,"id":1,"cmd":"stream_mono","args":{}}\n')
+                self.assertEqual(peer.recv(1), b'')
+            self.assertFalse(self.log.exists())
+            for _ in range(2):
+                with source_client.subscribe(path) as messages:
+                    items = list(messages)
+                self.check_lifecycle(items)
+                events = [m for m in items if m['type'] != 'audio']
+                self.assertEqual([e['type'] for e in events], ['source_added', 'source_removed']*2)
+                self.assertNotEqual(events[0]['id'], events[2]['id'])
+                self.assertLess(events[1]['sample'], 2*RATE)
+                self.assertLess(events[3]['sample'], 4*RATE-HOP)
+
+    def test_stream_mute_discards_pending_audio(self):
+        self.device(mute_after=50)
+        with self.serving() as path:
+            with source_client.subscribe(path) as messages:
+                items = list(messages)
+        blocks = self.check_lifecycle(items)
+        self.assertTrue(blocks)
+        self.assertEqual(items[-1]['type'], 'source_removed')
+        # First query precedes launch, then at most one full hop per allowed
+        # read. The priming hop plus any partial input must stay private.
+        self.assertLessEqual(len(blocks), 48)
+        self.assertEqual(len(self.queries), 51)
+
+    def test_stalled_reader_does_not_hold_capture(self):
+        self.device()
+        self.source.write_bytes(self.raw.read_bytes())
+        with self.serving() as path, socket.socket(socket.AF_UNIX) as stalled:
+            stalled.settimeout(3)
+            stalled.connect(str(path))
+            stalled.sendall(b'{"v":1,"id":1,"cmd":"stream_sources","args":{}}\n')
+            # Leave the first connection open and unread. The next client must
+            # still receive a fresh stream starting at sample zero.
+            with source_client.subscribe(path) as messages:
+                first = next(messages)
+                self.assertEqual(first['sample'], 0)
+                self.assertEqual(first['raw'], self.raw.read_bytes()[:HOP*27])
+            with stalled.makefile('rb') as stream:
+                partial = stream.read()
+            self.assertGreater(len(partial), 0)
+            self.assertLess(len(partial), self.raw.stat().st_size)
+
+    def test_reader_rejects_truncated_audio(self):
+        header = b'{"type":"audio","sample":0,"samples":256,"raw_bytes":6912,"sources":[{"id":1}]}\n'
+        for payload in (header[:-1], header+bytes(6911), header+bytes(6912+511)):
+            with self.assertRaises(EOFError):
+                list(source_client._messages(io.BytesIO(payload)))

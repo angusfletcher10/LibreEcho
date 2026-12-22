@@ -79,8 +79,10 @@ flowchart LR
   B --> P["Soft spectral mask per source"]
   L --> S["Select focused audio"]
   P --> S
-  M --> U["Private stream before lock"]
-  S --> U
+  T --> U["Private stream with raw lanes and processed sources"]
+  P --> U
+  R --> U
+  M --> V
   P --> V["Recording and offline report"]
   S --> V
   T --> V
@@ -170,26 +172,68 @@ before export. Capture checks the hardware privacy state and the compact
 ## Serve live audio without recording
 
 ```sh
+mkdir -p sessions
 mkdir -m 700 sessions/private
-./audiod serve --socket sessions/private/mic.sock --keyword word.wav
+./audiod serve --socket sessions/private/sources.sock
 ```
 
-The foreground service accepts one client at a time from its owner-only
-directory. It starts capture on the exact compact LibreEcho
-[`stream_mono` request](https://github.com/aslater3/LibreEcho-UI/blob/4f4026689c78df305fc32c9a67ac84bd551c3f40/src/adapter/waked.c#L196-L237)
-followed by a newline.
+One local consumer receives two things on the same Unix socket. Both use a
+zero-based 16 kHz sample counter scoped to the connection.
+
+1. **Source events.** `source_added` arrives before the first audio for a
+   confirmed direction. Its ID survives motion and short pauses.
+   `source_removed` arrives at the first sample without that track. A new
+   occupant of the same tracking slot gets a fresh ID. Track IDs identify
+   directions over time and make no claim about the identity of a speaker.
+2. **Audio.** Every 16 ms block contains the original nine raw lanes and a
+   separate post-filtered mono channel for each confirmed source. Raw data
+   continues even when the list is empty. There is no automatic switch to a
+   selected speaker. The consumer decides which channels to use.
+
+[client.py](client.py) is a standard-library reader. Run this example from this
+directory on the same machine as the service. Keep up with the stream and move
+slow operations out of the read loop.
+
+```python
+from client import subscribe
+
+with subscribe("sessions/private/sources.sock") as records:
+    for record in records:
+        if record["type"] != "audio":
+            print(record)
+            continue
+        raw = record["raw"]
+        for source in record["sources"]:
+            track_id, pcm = source["id"], source["pcm"]
+```
+
+For other clients send the exact compact request below followed by a newline.
+This replaces the prototype's `stream_mono` handshake. A stock mono client
+cannot decode this stream and its request is rejected before capture.
 
 ```json
-{"v":1,"id":1,"cmd":"stream_mono","args":{}}
+{"v":1,"id":1,"cmd":"stream_sources","args":{}}
 ```
 
-After a successful JSON header the client receives headerless 16 kHz mono
-PCM16LE. The calibrated mix plays until lock, then the focused output takes
-over on the same sample clock. Mute, lost status, client disconnect, blocked
-output or capture failure terminates that stream. Reconnecting starts fresh.
-No recording is written. Use Ctrl-C to stop. This implements only the mono
-stream request. It has no subscription to a running `waked` and does not
-implement the full stock microphone API.
+Read one newline-terminated JSON header at a time. Examples of the three
+headers follow. Only an audio header has a binary payload.
+
+```jsonl
+{"type":"source_added","sample":512,"id":1}
+{"type":"audio","sample":512,"samples":256,"raw_bytes":6912,"sources":[{"id":1,"azimuth_deg":315}]}
+{"type":"source_removed","sample":32768,"id":1}
+```
+
+Read exactly `raw_bytes` bytes of interleaved S24_3LE, then `samples * 2`
+bytes of mono PCM16LE per source in header order. The next header starts
+immediately. Audio can contain newlines. Use the ID when the list changes.
+The service buffers one raw hop for alignment with the processed audio.
+
+The foreground service accepts one consumer at a time. It opens tinycap after
+the request and writes no recordings. Disconnect, mute, lost status, capture
+failure or a blocked writer ends the stream. On shutdown it retires remaining
+IDs when possible. Treat EOF as removal of all IDs and discard any incomplete
+block. Reconnecting starts fresh. Use Ctrl-C to stop.
 
 ## Build and validation
 

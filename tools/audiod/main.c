@@ -20,7 +20,8 @@ static void usage(void)
 {
     fputs("audiod record --seconds 1..30 --out NEW_DIR [--tinycap /sbin/tinycap]\n"
           "audiod replay --raw capture.raw --out NEW_DIR\n"
-          "audiod serve --socket PRIVATE_DIR/mic.sock [--tinycap /sbin/tinycap]\n"
+          "audiod serve --socket PRIVATE_DIR/sources.sock [--tinycap /sbin/tinycap]\n"
+          "Serve: stream_sources sends source_added/source_removed and raw + per-source audio.\n"
           "All: [--array array.txt] [--keyword word.wav [--threshold 0.82]]\n"
           "Record/replay: [--wake seconds[:degrees]] (repeatable, in increasing order)\n"
           "Raw input: 16 kHz, 9 lanes, S24_3LE, 16 significant high bits.\n"
