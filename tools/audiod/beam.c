@@ -1,4 +1,5 @@
 #include "beam.h"
+#include "fft.h"
 
 #include <complex.h>
 #include <math.h>
@@ -38,28 +39,13 @@ static float delta(float a, float b) { return remainderf(a-b, SECTORS); }
 
 static void fft(const Beam *b, C a[N], int inverse)
 {
-    for (unsigned i = 1, j = 0; i < N; i++) {
-        unsigned bit = N/2;
-        for (; j & bit; bit >>= 1) j ^= bit;
-        j ^= bit;
-        if (i < j) {
-            C tmp = a[i];
-            a[i] = a[j];
-            a[j] = tmp;
-        }
-    }
-    for (int s = 1; s < N; s *= 2) {
-        for (int i = 0; i < N; i += 2*s) {
-            for (int j = 0; j < s; j++) {
-                C r = b->roots[j * (HOP/s)];
-                C t = a[i+j+s] * (inverse ? conjf(r) : r);
-                a[i+j+s] = a[i+j] - t;
-                a[i+j] += t;
-            }
-        }
-    }
-    if (inverse)
-        for (int i = 0; i < N; i++) a[i] /= N;
+    transform(b->roots, a, inverse);
+}
+
+int beam_geometry(const Beam *b, Mic *mics)
+{
+    memcpy(mics, b->mic, b->count*sizeof(*mics));
+    return b->count;
 }
 
 Beam *beam_init(const Mic *mics, int count)

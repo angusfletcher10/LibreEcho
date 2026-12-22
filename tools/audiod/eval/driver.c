@@ -134,6 +134,10 @@ int run_core(int engine, const uint8_t *raw, const int16_t *stem, int samples,
             for (int i = 0; i < AR_HOP; ++i) {
                 if (!wake) {
                     for (int s = 0; s < AR_MAX_TRACKS; ++s) {
+                        /* A 16 ms packet cannot carry two speaker IDs for a
+                         * single slot. Never attach a replacement's second
+                         * 8 ms to the previous speaker's wake history. */
+                        if (off && r->tracks[1][s+1][0] != a.tracks[s].id) continue;
                         r->audio[s][1][off+i] = ar_clip16(a.tap[AR_TAP_SOURCE0+s][i]);
                         if (stem)
                             r->source_stem[s][1][off+i] = ar_clip16(a.shadow_tap[0][AR_TAP_SOURCE0+s][i]);

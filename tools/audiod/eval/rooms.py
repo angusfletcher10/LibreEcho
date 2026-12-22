@@ -55,10 +55,10 @@ def write(path, samples):
         wav.writeframes(np.clip(np.rint(samples), -32768, 32767).astype('<i2').tobytes())
 
 
-def synthesise(directory):
+def synthesise(directory, keyword='Computer.'):
     directory.mkdir(mode=0o700)
     for voice, speed, text in VOICES:
-        for label, phrase in [('wake', 'Computer.'), ('text', text), ('tv', NEWS)]:
+        for label, phrase in [('wake', keyword), ('text', text), ('tv', NEWS)]:
             subprocess.run(['say', '-v', voice, '-r', str(speed),
                             '-o', directory / f'{voice}-{label}.wav',
                             '--data-format=LEI16@16000', phrase], check=True, timeout=20)

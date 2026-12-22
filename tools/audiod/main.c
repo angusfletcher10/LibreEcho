@@ -22,7 +22,8 @@ static void usage(void)
           "audiod replay --raw capture.raw --out NEW_DIR\n"
           "audiod serve --socket PRIVATE_DIR/sources.sock [--tinycap /sbin/tinycap]\n"
           "Serve: stream_sources sends source_added/source_removed and raw + per-source audio.\n"
-          "All: [--array array.txt] [--keyword word.wav [--threshold 0.82]]\n"
+          "All: [--array array.txt]\n"
+          "Record/replay: [--keyword word.wav [--threshold 0.82]]\n"
           "Record/replay: [--wake seconds[:degrees]] (repeatable, in increasing order)\n"
           "Raw input: 16 kHz, 9 lanes, S24_3LE, 16 significant high bits.\n"
           "Keyword: one isolated 16 kHz mono PCM16 WAV, up to 2 seconds.\n",
@@ -218,16 +219,16 @@ int main(int argc, char **argv)
     signal(SIGTERM,stop);
     if (server) {
         if (!socket || s.samples || raw || out || count) goto bad;
+        if (word) fputs("serve ignores --keyword. Run waked for Alexa detection.\n",stderr);
         array(&s,map);
         int listener = stream_listen(socket);
         if (listener < 0) { perror("Private microphone socket"); return 1; }
         int rc = 0;
         while (!interrupted) {
-            /* New state on every connection, including after privacy changes. */
+            /* No audio or IDs survive the last subscriber or a privacy change. */
             Beam *b = beam_init(s.mics,s.count);
-            if (!b || (word && enroll(b,word,s.threshold))) {
-                fputs("Failed to initialise beamformer or keyword.\n",stderr);
-                free(b);
+            if (!b) {
+                fputs("Failed to initialise beamformer.\n",stderr);
                 rc = 1;
                 break;
             }

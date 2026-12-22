@@ -1,6 +1,7 @@
 """Exercise native audiod with generated wavefronts and a fake capture device."""
 import base64
-from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, ExitStack
 import io
 import json
 from pathlib import Path
@@ -181,7 +182,7 @@ class Audiod(unittest.TestCase):
                    *opts, success=False)
             self.assertFalse(self.out.exists())
 
-    def device(self, mute_after=None, payload=None):
+    def device(self, mute_after=None, payload=None, paced=False):
         self.latch.write_text('0\n')
         self.log = self.work / 'args'
         self.fake = self.work / 'tinycap'
@@ -190,11 +191,15 @@ class Audiod(unittest.TestCase):
         self.fake.write_text(f"""#!{sys.executable}
 from pathlib import Path
 import sys
+import time
 Path({str(self.log)!r}).write_text(' '.join(sys.argv[1:]))
 data = Path({str(self.source)!r}).read_bytes()
-for i in range(0, len(data), 1723):
-    sys.stdout.buffer.write(data[i:i+1723])
+step = {HOP*27 if paced else 1723}
+for i in range(0, len(data), step):
+    sys.stdout.buffer.write(data[i:i+step])
     sys.stdout.buffer.flush()
+    if {paced}:
+        time.sleep(.005)
 """)
         self.fake.chmod(0o700)
         server = socket.socket(socket.AF_UNIX)
@@ -319,6 +324,122 @@ for i in range(0, len(data), 1723):
         self.assertFalse(active)
         return blocks
 
+    def test_shared_audio_and_history(self):
+        self.device(paced=True)
+        signal = np.zeros(5*RATE)
+        signal[RATE//2:RATE*3//2] = scene.tone(1, 139, 1.65)*.06
+        signal[3*RATE:] = scene.tone(2, 171, 1.55)*.06
+        data = scene.project([(signal, 145)])
+        # Make every raw hop identifiable, even in the gap between speakers.
+        data[:, 8] = np.random.default_rng(23).uniform(-.5, .5, len(data))
+        raw = scene.pack(data)
+        self.source.write_bytes(raw)
+        with self.serving() as path, ExitStack() as stack:
+            self.assertEqual(source_client.get_history(path), b'')
+            self.assertFalse(self.log.exists())
+            messages = stack.enter_context(source_client.subscribe(path))
+            items = [next(messages)]
+            self.assertEqual(items[0]['sources'], [])
+            readers = stack.enter_context(ThreadPoolExecutor(max_workers=5))
+
+            def read(subscription):
+                return readers.submit(list, stack.enter_context(subscription))
+
+            # A fixed bearing must work before the first ID even exists.
+            direction = read(source_client.subscribe_direction(path, 145))
+            lanes = read(source_client.subscribe_raw(path))
+            while items[-1]['type'] != 'source_added':
+                items.append(next(messages))
+            track = items[-1]['id']
+            mono = read(source_client.subscribe_source(path, track))
+            following = read(source_client.subscribe_direction(path, 145, follow=True))
+            while items[-1]['sample'] < 4*RATE:
+                items.append(next(messages))
+            # Drain the multiplexed stream while reading history, including a
+            # non-hop-aligned interval that straddles the ring's wrap point.
+            rest = readers.submit(list, messages)
+            end = 3*RATE + 1701
+            clip = source_client.get_history(path, .25, end=end)
+            self.assertEqual(clip, raw[(end-RATE//4)*27:end*27])
+            directed = source_client.get_history(path, .25, azimuth=145, end=end)
+            self.assertEqual(len(directed), RATE//4*2)
+            # The default geometry needs a common two-sample delay to keep
+            # interpolation causal, including at the latest available sample.
+            self.assertGreater(np.corrcoef(np.frombuffer(directed, '<i2'),
+                                           signal[end-RATE//4-2:end-2])[0, 1], .9)
+            self.assertEqual(len(source_client.get_history(path, .25, 145)), RATE//4*2)
+            self.assertEqual(source_client.get_history(path, .125, end=RATE//2), b'')
+            self.assertEqual(source_client.get_history(path, .125, end=6*RATE), b'')
+            latest = source_client.get_history(path)
+            self.assertEqual(len(latest), 3*RATE*27)
+            self.assertGreaterEqual(raw.find(latest), 0)
+            with source_client.subscribe_source(path, track) as expired:
+                self.assertEqual(list(expired), [])
+            items.extend(rest.result(timeout=5))
+            blocks = self.check_lifecycle(items)
+            expected = [s['pcm'] for b in blocks for s in b['sources'] if s['id'] == track]
+            selected = mono.result(timeout=3)
+            self.assertTrue(selected)
+            self.assertEqual(selected, expected[-len(selected):])
+            received = lanes.result(timeout=3)
+            self.assertTrue(received)
+            self.assertEqual(received, [b['raw'] for b in blocks[-len(received):]])
+            first_track = next(m['sample'] for m in items if m['type'] == 'source_added')
+            self.assertGreater(len(direction.result(timeout=3)), len(blocks)-first_track//HOP)
+            for future in (direction, following):
+                pcm = future.result(timeout=3)
+                self.assertTrue(any(b.strip(b'\0') for b in pcm))
+                self.assertTrue(all(len(b) == 2*HOP for b in pcm))
+            self.assertEqual(source_client.get_history(path), b'')
+
+    def test_history_and_stream_bounds(self):
+        for args in ({'duration': 0}, {'duration': 3.001}, {'duration': float('nan')},
+                     {'end': -1}, {'end': 3*RATE-1}, {'end': 2**64}, {'azimuth': 360}):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                source_client.get_history(self.work / 'absent', **args)
+        with self.assertRaises(EOFError):
+            list(source_client._blocks(io.BytesIO(bytes(2*HOP+1)), 2*HOP))
+
+    def test_listener_channels_are_mono_and_aligned(self):
+        self.device()
+        pcm = scene.project([(scene.tone(1, 180, 2)*.05, 95)])
+        self.source.write_bytes(scene.pack(pcm))
+        import struct
+        layout = struct.Struct('<Q12i')
+        with self.serving() as path, source_client._request(path, 'subscribe_listener', {}, 4) as f:
+            blocks = list(source_client._blocks(f, 3128))
+        self.assertEqual(len(blocks), RATE//HOP-1)
+        ids = set()
+        for i, block in enumerate(blocks):
+            start, version, count, *meta = layout.unpack_from(block)
+            self.assertEqual((start, version), (i*HOP, 1))
+            self.assertIn(count, range(4))
+            ids.update(meta[:count])
+            samples = np.frombuffer(block[layout.size:], '<i2').reshape(6, HOP)
+            self.assertTrue(np.array_equal(samples[0], np.rint(pcm[start:start+HOP, 6]*32768)))
+            self.assertFalse(samples[2+count:].any())
+        self.assertTrue(ids)
+
+    def check_alexa_live(self):
+        # Invoked by make test-waked with the pinned local assets.
+        from tools.audiod.eval import rooms
+        import os
+        self.device(paced=True)
+        signal = np.zeros(5*RATE)
+        word = rooms.read(SOURCE/'build/alexa-voices/Samantha-wake.wav')/32768
+        signal[2*RATE:2*RATE+len(word)] = word
+        self.source.write_bytes(scene.pack(scene.project([(signal, 145)])))
+        with self.serving() as path:
+            result = invoke(SOURCE/'build/waked', '--socket', path,
+                            '--models', SOURCE/'build/oww', '--runtime', os.environ['ORT_LIB'])
+        events = [json.loads(line) for line in result.stdout.splitlines()]
+        self.assertEqual(len(events), 1)
+        e = events[0]
+        self.assertEqual(e['type'], 'wake')
+        self.assertGreater(e['source_id'], 0)
+        self.assertLessEqual(compare.error(e['azimuth_deg'], 145), 20)
+        self.assertGreaterEqual(e['confidence'], .55)
+
     def test_stream_on_demand(self):
         self.device()
         raw = bytearray(self.raw.read_bytes())
@@ -326,7 +447,8 @@ for i in range(0, len(data), 1723):
         # newline characters that must not be interpreted as JSON boundaries.
         raw[::3] = b'\n' * (len(raw)//3)
         self.source.write_bytes(raw)
-        frames = self.replay('--keyword', self.word, raw=self.source)
+        # A legacy keyword option must not change source lifetimes in serve.
+        frames = self.replay(raw=self.source)
         with self.serving('--keyword', self.word) as path:
             with source_client.subscribe(path) as messages:
                 blocks = self.check_lifecycle(list(messages))
@@ -336,9 +458,8 @@ for i in range(0, len(data), 1723):
         self.assertEqual(max(len(b['sources']) for b in blocks), 3)
         self.assertFalse(blocks[0]['sources'])
         outputs = [(self.out / f'source-{i}.wav').read_bytes()[44:] for i in (1, 2, 3)]
-        target = (self.out / 'target.wav').read_bytes()[44:]
-        locked = set()
         for block, frame in zip(blocks, frames):
+            self.assertEqual(frame['lock'], -1)
             begin = block['sample'] * 2
             end = begin + HOP * 2
             expected = {t['id']: (slot, t['deg']) for slot, t in enumerate(frame['tracks'])
@@ -348,9 +469,19 @@ for i in range(0, len(data), 1723):
                 slot, bearing = expected[source['id']]
                 self.assertEqual(source['azimuth_deg'], bearing)
                 self.assertEqual(source['pcm'], outputs[slot][begin:end])
-                if slot == frame['lock']:
-                    self.assertEqual(source['pcm'], target[begin:end])
-                    locked.add(source['id'])
+
+        # Preserve the old offline template/target reconstruction check.
+        self.out = self.work / 'keyword'
+        tagged = self.replay('--keyword', self.word, raw=self.source)
+        target = (self.out / 'target.wav').read_bytes()[44:]
+        sources = [(self.out / f'source-{i}.wav').read_bytes()[44:] for i in (1, 2, 3)]
+        locked = set()
+        for i, frame in enumerate(tagged):
+            slot = frame['lock']
+            if slot >= 0:
+                begin = i*HOP*2
+                self.assertEqual(sources[slot][begin:begin+2*HOP], target[begin:begin+2*HOP])
+                locked.add(frame['tracks'][slot]['id'])
         self.assertEqual(len(locked), 1)
 
     def test_stream_slot_reuse_and_reconnect(self):
@@ -398,12 +529,15 @@ for i in range(0, len(data), 1723):
             stalled.settimeout(3)
             stalled.connect(str(path))
             stalled.sendall(b'{"v":1,"id":1,"cmd":"stream_sources","args":{}}\n')
-            # Leave the first connection open and unread. The next client must
-            # still receive a fresh stream starting at sample zero.
+            # The second subscriber runs concurrently. Keep the first unread
+            # long enough to exhaust its queue while the second keeps going.
             with source_client.subscribe(path) as messages:
                 first = next(messages)
                 self.assertEqual(first['sample'], 0)
                 self.assertEqual(first['raw'], self.raw.read_bytes()[:HOP*27])
+                rest = list(messages)
+                self.assertEqual(sum(m['type'] == 'audio' for m in rest)+1,
+                                 self.raw.stat().st_size//(27*HOP)-1)
             with stalled.makefile('rb') as stream:
                 partial = stream.read()
             self.assertGreater(len(partial), 0)

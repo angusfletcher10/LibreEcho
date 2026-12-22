@@ -40,6 +40,7 @@ static inline int16_t decode(const uint8_t *p, int lane)
 
 typedef struct Beam Beam;
 Beam *beam_init(const Mic *mics, int count);
+int beam_geometry(const Beam *b, Mic *mics);
 int beam_enroll(Beam *b, const int16_t *word, int n, float threshold);
 void beam_process(Beam *b, const uint8_t *samples, int n, const Wake *wake,
                   Frame *frame, Audio *out);

@@ -1,18 +1,27 @@
 #define _POSIX_C_SOURCE 200809L
 #include "stream.h"
 #include "capture.h"
+#include "ears.h"
 
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
 #include <poll.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
+
+enum {
+    PEERS = 12, RAW_BYTES = HOP * STRIDE, GAP_MS = 1200,
+    /* Up to two lifecycle events per slot, one header and all PCM. */
+    LEGACY_BYTES = TRACKS*(2*128 + 2*HOP) + 384 + RAW_BYTES,
+    QUEUE_HOPS = 8
+};
 
 int stream_listen(const char *path)
 {
@@ -32,41 +41,35 @@ int stream_listen(const char *path)
     *slash = '/';
     int fd = socket(AF_UNIX,SOCK_STREAM,0);
     if (fd < 0) return -1;
-    if (fcntl(fd,F_SETFD,FD_CLOEXEC) || bind(fd,(struct sockaddr *)&addr,sizeof(addr))) {
+    if (fcntl(fd,F_SETFD,FD_CLOEXEC) || fcntl(fd,F_SETFL,O_NONBLOCK) ||
+        bind(fd,(struct sockaddr *)&addr,sizeof(addr))) {
         close(fd);
         return -1; /* Never unlink a pre-existing socket. */
     }
-    if (chmod(path,0600) || listen(fd,1)) {
+    if (chmod(path,0600) || listen(fd,PEERS)) {
         close(fd);
         unlink(path);
         return -1;
     }
-    fprintf(stderr,"Listening on %s. Capture starts on a stream_sources request.\n",path);
+    fprintf(stderr,"Listening on %s. Capture starts on a live subscription.\n",path);
     return fd;
 }
 
-/* Keep the binary stream opt-in. A stock mono client cannot decode it. */
-static int handshake(int fd)
-{
-    static const char request[] = "{\"v\":1,\"id\":1,\"cmd\":\"stream_sources\",\"args\":{}}\n";
-    char buf[sizeof(request)-1];
-    struct pollfd p = {.fd=fd,.events=POLLIN};
-    for (size_t n = 0; n < sizeof(buf);) {
-        if (poll(&p,1,100) != 1) return 0;
-        ssize_t got = read(fd,buf+n,sizeof(buf)-n);
-        if (got <= 0 || memcmp(buf+n,request+n,got)) return 0;
-        n += got;
-    }
-    return 1;
-}
-
+enum Mode { REQUEST, HISTORY, LEGACY, RAW, LISTENER, SOURCE, DIRECTION };
 typedef struct {
     int fd;
+    enum Mode mode;
     int64_t deadline;
+    char request[160];
+    size_t received;
+    uint8_t *data;
+    size_t capacity, sent, used;
+    Focus *focus;
+    int source;
+    /* Legacy clients have connection-relative clocks and lifecycle events. */
     uint64_t sample;
     int ids[TRACKS];
-    uint8_t raw[HOP*STRIDE];
-} Output;
+} Peer;
 
 static int64_t now_ms(void)
 {
@@ -75,40 +78,167 @@ static int64_t now_ms(void)
     return (int64_t)t.tv_sec*1000 + t.tv_nsec/1000000;
 }
 
-/* Allow a briefly descheduled reader to catch up. All writes for a hop
- * share a deadline. Never accumulate a queue of microphone audio. */
-static int send_bytes(const Output *out, const void *data, size_t size)
+static void disconnect_peer(Peer *p)
 {
-    const uint8_t *p = data;
-    while (size) {
-        ssize_t n = write(out->fd,p,size);
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            int left = (int)(out->deadline-now_ms());
-            struct pollfd peer = {.fd=out->fd,.events=POLLOUT};
-            if (left <= 0 || poll(&peer,1,left) != 1 || !(peer.revents & POLLOUT)) return -1;
-            continue;
-        }
-        if (n <= 0) return -1;
-        p += n;
-        size -= n;
+    if (p->fd < 0) return;
+    close(p->fd);
+    if (p->focus) ears_unfocus(p->focus);
+    free(p->data);
+    *p = (Peer){.fd=-1};
+}
+
+static void accept_peer(int listener, Peer *p)
+{
+    int fd = accept(listener,NULL,NULL);
+    if (fd < 0) return;
+    if (!p || fcntl(fd,F_SETFD,FD_CLOEXEC) || fcntl(fd,F_SETFL,O_NONBLOCK)) {
+        close(fd);
+        return;
+    }
+    *p = (Peer){.fd=fd,.deadline=now_ms()+500};
+}
+
+/* Parse only the compact v1 request grammar. In particular, never send
+ * microphone bytes in response to an unsupported or partial command. */
+static int take(const char **s, const char *prefix)
+{
+    size_t len = strlen(prefix);
+    if (strncmp(*s,prefix,len)) return 0;
+    *s += len;
+    return 1;
+}
+
+static int number(const char **s, uint64_t *value)
+{
+    if (**s < '0' || **s > '9') return 0;
+    char *end;
+    errno = 0;
+    *value = strtoull(*s,&end,10);
+    if (errno || (**s == '0' && end != *s+1)) return 0;
+    *s = end;
+    return 1;
+}
+
+/* Snapshot the interval once. The ring can wrap while the client reads. */
+static int history(Peer *p, const Ears *ears, const char *args)
+{
+    uint64_t samples, end = ears_end(ears), angle;
+    int azimuth = -1;
+    if (!end || !take(&args,"\"samples\":") || !number(&args,&samples) ||
+        !samples || samples > 3*RATE) return -1;
+    if (take(&args,",\"azimuth\":")) {
+        if (!number(&args,&angle) || angle >= 360) return -1;
+        azimuth = (int)angle;
+    }
+    if (take(&args,",\"end\":")) {
+        if (!number(&args,&end) || end < samples || end > ears_end(ears)) return -1;
+    } else if (samples > end) {
+        samples = end;
+    }
+    if (strcmp(args,"}}\n")) return -1;
+    p->mode = HISTORY;
+    p->deadline = now_ms()+3000;
+    p->used = samples*(azimuth < 0 ? STRIDE : sizeof(int16_t));
+    p->data = malloc(p->used);
+    if (!p->data || ears_history(ears,end,(int)samples,azimuth,p->data) != (int)samples)
+        return -1;
+    return 0;
+}
+
+static int source_slot(const Listener *block, int id)
+{
+    for (int i = 0; i < block->count; i++)
+        if (block->id[i] == id) return i;
+    return -1;
+}
+
+static int handshake(Peer *p, Ears *ears, const Listener *latest)
+{
+    size_t left = sizeof(p->request)-1-p->received;
+    ssize_t got = read(p->fd,p->request+p->received,left);
+    if (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return 0;
+    if (got <= 0 || memchr(p->request+p->received,0,got)) return -1;
+    p->received += got;
+    p->request[p->received] = 0;
+    const char *s = p->request;
+    if (!strchr(s,'\n')) return (size_t)got < left ? 0 : -1;
+    if (!take(&s,"{\"v\":1,\"id\":1,\"cmd\":\"")) return -1;
+    uint64_t value;
+    size_t bytes = sizeof(int16_t)*HOP;
+    if (take(&s,"stream_sources\",\"args\":{")) {
+        p->mode = LEGACY;
+        bytes = LEGACY_BYTES;
+    } else if (take(&s,"subscribe_raw\",\"args\":{")) {
+        p->mode = RAW;
+        bytes = RAW_BYTES;
+    } else if (take(&s,"subscribe_listener\",\"args\":{")) {
+        p->mode = LISTENER;
+        bytes = sizeof(Listener);
+    } else if (take(&s,"subscribe_source\",\"args\":{\"id\":")) {
+        if (!number(&s,&value) || !value || value > INT32_MAX ||
+            source_slot(latest,(int)value) < 0) return -1;
+        p->mode = SOURCE;
+        p->source = (int)value;
+    } else if (take(&s,"subscribe_direction\",\"args\":{\"azimuth\":")) {
+        if (!number(&s,&value) || value >= 360) return -1;
+        int follow = take(&s,",\"follow\":true");
+        if (!follow) (void)take(&s,",\"follow\":false");
+        p->mode = DIRECTION;
+        p->focus = follow ? ears_focus_follow(ears,(int)value) : ears_focus(ears,(int)value);
+        if (!p->focus) return -1;
+    } else if (take(&s,"get_history\",\"args\":{")) {
+        return history(p,ears,s);
+    } else {
+        return -1;
+    }
+    if (strcmp(s,"}}\n")) return -1;
+    p->capacity = bytes*QUEUE_HOPS;
+    /* A three-source legacy packet exceeds the default 8 KiB Unix socket
+     * buffer on macOS. Let at least a complete packet fit in one write. */
+    int buffer = (int)p->capacity;
+    if (buffer > 8192)
+        (void)setsockopt(p->fd,SOL_SOCKET,SO_SNDBUF,&buffer,sizeof(buffer));
+    p->data = malloc(p->capacity);
+    return p->data ? 0 : -1;
+}
+
+/* One nonblocking write per poll turn. A slow reader can lose its own
+ * connection but can never hold up the microphone or another subscriber. */
+static int flush(Peer *p)
+{
+    size_t left = p->used-p->sent;
+    ssize_t n = write(p->fd,p->data+p->sent,left > 65536 ? 65536 : left);
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return 0;
+    if (n <= 0) return -1;
+    p->sent += n;
+    if (p->sent == p->used) {
+        p->sent = p->used = 0;
+        if (p->mode == HISTORY) return -1;
     }
     return 0;
 }
 
-static int event(const Output *out, int id, const char *type)
+static int append(Peer *p, const void *data, size_t size)
+{
+    if (size > p->capacity-p->used) return -1;
+    memcpy(p->data+p->used,data,size);
+    p->used += size;
+    return 0;
+}
+
+static int event(Peer *out, int id, const char *type)
 {
     char line[128];
     int n = snprintf(line,sizeof(line),
         "{\"type\":\"%s\",\"sample\":%" PRIu64 ",\"id\":%d}\n",type,out->sample,id);
     if (n < 0 || (size_t)n >= sizeof(line)) return -1;
-    return send_bytes(out,line,n);
+    return append(out,line,n);
 }
 
 /* A slot stays with one track until expiry. Only publish confirmed tracks.
  * A NULL frame retires all remaining IDs at the next sample boundary. */
-static int changes(Output *out, const Frame *frame)
+static int changes(Peer *out, const Frame *frame)
 {
-    out->deadline = now_ms()+HOP*1000/RATE;
     for (int s = 0; s < TRACKS; s++) {
         int id = frame && frame->bearing[s] >= 0 ? frame->id[s] : 0;
         if (id == out->ids[s]) continue;
@@ -119,13 +249,13 @@ static int changes(Output *out, const Frame *frame)
     return 0;
 }
 
-static int publish(Output *out, const Frame *frame, const Audio *audio)
+static int legacy(Peer *out, const uint8_t *raw, const Frame *frame, const Audio *audio)
 {
     if (changes(out,frame)) return -1;
     char header[384];
     int n = snprintf(header,sizeof(header),
         "{\"type\":\"audio\",\"sample\":%" PRIu64 ",\"samples\":%d,"
-        "\"raw_bytes\":%zu,\"sources\":[",out->sample,HOP,sizeof(out->raw));
+        "\"raw_bytes\":%d,\"sources\":[",out->sample,HOP,RAW_BYTES);
     if (n < 0 || (size_t)n >= sizeof(header)) return -1;
     int count = 0;
     for (int s = 0; s < TRACKS; s++) {
@@ -138,58 +268,151 @@ static int publish(Output *out, const Frame *frame, const Audio *audio)
     }
     if (sizeof(header)-n < 3) return -1;
     memcpy(header+n,"]}\n",3);
-    if (send_bytes(out,header,n+3) || send_bytes(out,out->raw,sizeof(out->raw))) return -1;
+    if (append(out,header,n+3) || append(out,raw,RAW_BYTES)) return -1;
     for (int s = 0; s < TRACKS; s++) {
-        if (out->ids[s] && send_bytes(out,audio->source[s],sizeof(audio->source[s]))) return -1;
+        if (out->ids[s] && append(out,audio->source[s],sizeof(audio->source[s]))) return -1;
     }
     out->sample += HOP;
     return 0;
 }
 
-static void stream(int fd, Beam *beam, const char *binary, volatile sig_atomic_t *stop)
+static int publish(Peer *p, const uint8_t *raw, const Frame *frame, const Audio *audio,
+                   const Listener *listener)
 {
-    Capture cap;
-    if (!handshake(fd) || *stop || capture_start(&cap,binary)) return;
-    uint8_t raw[HOP*STRIDE];
-    Output out = {.fd=fd};
-    int pending = 0, filled = 0;
-    struct pollfd peer = {.fd=fd,.events=POLLIN};
-    while (!*stop && poll(&peer,1,0) == 0) {
-        int got = capture_read(&cap,raw+filled,sizeof(raw)-filled);
-        if (got <= 0) break;
+    if (p->sent) {
+        p->used -= p->sent;
+        memmove(p->data,p->data+p->sent,p->used);
+        p->sent = 0;
+    }
+    switch (p->mode) {
+    case LEGACY:
+        return legacy(p,raw,frame,audio);
+    case RAW:
+        return append(p,raw,RAW_BYTES);
+    case LISTENER:
+        return append(p,listener,sizeof(*listener));
+    case SOURCE: {
+        int slot = source_slot(listener,p->source);
+        if (slot < 0) return -1; /* Never follow a new occupant of the slot. */
+        return append(p,listener->pcm[slot],sizeof(listener->pcm[slot]));
+    }
+    case DIRECTION: {
+        int16_t mono[HOP];
+        if (ears_render(p->focus,raw,mono)) return -1;
+        return append(p,mono,sizeof(mono));
+    }
+    default:
+        return -1;
+    }
+}
+
+static int subscribed(const Peer *peers)
+{
+    for (int i = 0; i < PEERS; i++)
+        if (peers[i].mode != REQUEST && peers[i].mode != HISTORY) return 1;
+    return 0;
+}
+
+int stream_one(int listener, Beam *beam, const char *binary, volatile sig_atomic_t *stop)
+{
+    Peer peers[PEERS] = {0};
+    for (int i = 0; i < PEERS; i++) peers[i].fd = -1;
+    Ears *ears = ears_new(beam);
+    if (!ears) return 1;
+    Capture cap = {.fd=-1,.pid=-1};
+    Listener latest = {0};
+    uint8_t raw[RAW_BYTES], previous[RAW_BYTES];
+    int pending = 0, filled = 0, result = 0;
+    int64_t expires = 0;
+
+    while (!*stop) {
+        struct pollfd fds[PEERS+2] = {
+            {.fd=listener,.events=POLLIN}, {.fd=cap.fd,.events=POLLIN}
+        };
+        for (int i = 0; i < PEERS; i++) {
+            fds[i+2].fd = peers[i].fd;
+            fds[i+2].events = POLLIN | (peers[i].used ? POLLOUT : 0);
+        }
+        int ready = poll(fds,PEERS+2,100);
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready < 0 || (fds[0].revents & (POLLERR|POLLHUP|POLLNVAL))) {
+            result = 1;
+            break;
+        }
+        int64_t now = now_ms();
+        if (*stop || (cap.fd >= 0 && now >= expires)) break;
+
+        /* Retire disconnected peers before considering new requests. A
+         * history read or a pending handshake never keeps a capture alive. */
+        int writing = 0;
+        for (int i = 0; i < PEERS; i++) {
+            Peer *p = &peers[i];
+            if (p->fd < 0) continue;
+            short re = fds[i+2].revents;
+            if ((re & (POLLERR|POLLHUP|POLLNVAL)) ||
+                (p->mode != REQUEST && (re & POLLIN)) ||
+                ((p->mode == REQUEST || p->mode == HISTORY) && now >= p->deadline)) {
+                disconnect_peer(p);
+            } else if (re & POLLOUT) {
+                writing = 1;
+            }
+        }
+        if (cap.fd >= 0 && (!subscribed(peers) || (writing && !capture_permitted()))) break;
+        Peer *available = NULL;
+        for (int i = 0; i < PEERS; i++) {
+            Peer *p = &peers[i];
+            short re = fds[i+2].revents;
+            if (p->fd >= 0 && (re & POLLIN) && handshake(p,ears,&latest)) disconnect_peer(p);
+            if (p->fd >= 0 && (re & POLLOUT) && flush(p)) disconnect_peer(p);
+            if (p->fd < 0) available = p;
+        }
+        if (cap.fd >= 0 && !subscribed(peers)) break;
+        if (fds[0].revents & POLLIN) accept_peer(listener,available);
+        if (cap.fd < 0) {
+            if (!subscribed(peers)) continue;
+            if (*stop || capture_start(&cap,binary)) break;
+            expires = now_ms()+GAP_MS;
+            continue;
+        }
+        if (!(fds[1].revents & POLLIN)) {
+            if (fds[1].revents & (POLLERR|POLLHUP|POLLNVAL)) break;
+            continue;
+        }
+        int got = capture_read(&cap,raw+filled,RAW_BYTES-filled);
+        if (got <= 0 || *stop) break;
         filled += got;
-        if (filled < (int)sizeof(raw)) continue;
+        if (filled < RAW_BYTES) continue;
+        expires = now_ms()+GAP_MS;
         filled = 0;
         if (!pending && !memcmp(raw,"RIFF",4)) break;
         Frame frame;
         Audio audio;
         beam_process(beam,raw,HOP,NULL,&frame,&audio);
-        if (*stop) break;
-        /* The overlap-add outputs belong to the previous raw hop. */
-        if (pending && publish(&out,&frame,&audio)) {
-            capture_stop(&cap);
-            return; /* A truncated block must be the last thing on the wire. */
+        /* The overlap-add outputs belong to the previous raw hop. Commit
+         * only aligned, privacy-checked audio to both the ring and streams. */
+        if (pending && !*stop) {
+            ears_push(ears,previous,&frame,&audio,&latest);
+            for (int i = 0; i < PEERS; i++) {
+                Peer *p = &peers[i];
+                if (p->mode == REQUEST || p->mode == HISTORY) continue;
+                if (publish(p,previous,&frame,&audio,&latest) || flush(p))
+                    disconnect_peer(p);
+            }
+            if (!subscribed(peers)) break;
         }
-        memcpy(out.raw,raw,sizeof(raw));
+        memcpy(previous,raw,RAW_BYTES);
         pending = 1;
     }
-    capture_stop(&cap);
-    (void)changes(&out,NULL);
-}
 
-int stream_one(int listener, Beam *beam, const char *binary, volatile sig_atomic_t *stop)
-{
-    struct pollfd p = {.fd=listener,.events=POLLIN};
-    while (!*stop) {
-        int rc = poll(&p,1,250);
-        if (!rc || (rc < 0 && errno == EINTR)) continue;
-        if (rc < 0 || !(p.revents & POLLIN)) return 1;
-        int fd = accept(listener,NULL,NULL);
-        if (fd < 0) return errno == EINTR ? 0 : 1;
-        if (!fcntl(fd,F_SETFD,FD_CLOEXEC) && !fcntl(fd,F_SETFL,O_NONBLOCK))
-            stream(fd,beam,binary,stop);
-        close(fd);
-        break;
+    /* Drop pending audio on every exit, including mute or a capture gap.
+     * Legacy removals may only follow a complete, already delivered hop. */
+    if (cap.fd >= 0) capture_stop(&cap);
+    for (int i = 0; i < PEERS; i++) {
+        Peer *p = &peers[i];
+        if (p->mode == LEGACY && !p->used && !changes(p,NULL) && p->used)
+            (void)flush(p);
+        disconnect_peer(p);
     }
-    return 0;
+    ears_free(ears);
+    return result;
 }

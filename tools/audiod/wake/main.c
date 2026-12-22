@@ -1,0 +1,155 @@
+#define _POSIX_C_SOURCE 200809L
+#include "detect.h"
+#include <inttypes.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+static FILE *request(const char *path, const char *cmd, int finite)
+{
+    struct sockaddr_un addr = {.sun_family = AF_UNIX};
+    if (strlen(path) >= sizeof(addr.sun_path)) return NULL;
+    strcpy(addr.sun_path, path);
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return NULL;
+    struct timeval limit = {.tv_sec=1};
+    if ((!finite || !setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof(limit))) &&
+        !connect(fd, (struct sockaddr *)&addr, sizeof(addr)) &&
+        write(fd, cmd, strlen(cmd)) == (ssize_t)strlen(cmd)) {
+        FILE *file = fdopen(fd, "rb");
+        if (file) return file;
+    }
+    close(fd);
+    return NULL;
+}
+
+static int history(void *path, uint64_t end, int n, int angle, int16_t *out)
+{
+    char cmd[192];
+    snprintf(cmd, sizeof(cmd), "{\"v\":1,\"id\":1,\"cmd\":\"get_history\","
+        "\"args\":{\"samples\":%d,\"azimuth\":%d,\"end\":%" PRIu64 "}}\n", n, angle, end);
+    FILE *reply = request(path, cmd, 1);
+    if (!reply) return -1;
+    int count = (int)fread(out, sizeof(*out), n, reply);
+    fclose(reply);
+    return count;
+}
+
+static int read_packet(FILE *in, Listener *p, uint64_t expected)
+{
+    size_t got = fread(p, 1, sizeof(*p), in);
+    if (!got && feof(in)) return 0;
+    if (got != sizeof(*p) || p->version != LISTENER_V1 ||
+        (expected && p->sample != expected) || p->sample%LISTENER_HOP ||
+        p->count < 0 || p->count > SOURCES || p->bearing < 0 || p->bearing >= 360) return -1;
+    for (int i = 0; i < p->count; ++i) {
+        if (p->id[i] <= 0 || p->angle[i] < 0 || p->angle[i] >= 360) return -1;
+        for (int j = 0; j < i; ++j) if (p->id[i] == p->id[j]) return -1;
+    }
+    return 1;
+}
+
+/* The socket reader must keep up during a burst of retrospective work.
+ * Fail closed on overflow. A disconnect (including mute) discards queued
+ * audio and any wake still being computed. */
+enum { CAPACITY = 64 };
+typedef struct {
+    Detector *detector;
+    Listener queue[CAPACITY];
+    pthread_mutex_t lock;
+    pthread_cond_t ready;
+    int head, count, closed;
+} Live;
+
+static void *consume(void *opaque)
+{
+    Live *live = opaque;
+    pthread_mutex_lock(&live->lock);
+    while (!live->closed) {
+        if (!live->count) {
+            pthread_cond_wait(&live->ready, &live->lock);
+            continue;
+        }
+        Listener p = live->queue[live->head];
+        live->head = (live->head+1)%CAPACITY;
+        --live->count;
+        pthread_mutex_unlock(&live->lock);
+        char event[256];
+        detector_feed(live->detector, &p, event);
+        pthread_mutex_lock(&live->lock);
+        if (*event && !live->closed) {
+            fputs(event, stdout);
+            fflush(stdout);
+        }
+    }
+    pthread_mutex_unlock(&live->lock);
+    return NULL;
+}
+
+static int listen_live(Detector *d, FILE *in)
+{
+    static Live live = {.lock=PTHREAD_MUTEX_INITIALIZER, .ready=PTHREAD_COND_INITIALIZER};
+    live.detector = d;
+    pthread_t worker;
+    if (pthread_create(&worker, NULL, consume, &live)) return -1;
+    Listener p;
+    int rc;
+    for (uint64_t sample = 0;; sample = p.sample+LISTENER_HOP) {
+        rc = read_packet(in, &p, sample);
+        pthread_mutex_lock(&live.lock);
+        if (live.count == CAPACITY) {
+            fputs("waked: inference queue overrun\n", stderr);
+            rc = -1;
+        }
+        if (rc <= 0) live.closed = 1;
+        else {
+            live.queue[(live.head+live.count)%CAPACITY] = p;
+            ++live.count;
+        }
+        pthread_cond_signal(&live.ready);
+        pthread_mutex_unlock(&live.lock);
+        if (rc <= 0) break;
+    }
+    pthread_join(worker, NULL);
+    return rc;
+}
+
+int main(int argc, char **argv)
+{
+    char *library = NULL, *directory = NULL, *path = NULL;
+    Mode mode = COMBINED;
+    for (int i = 1; i < argc; i += 2) {
+        if (i+1 == argc) goto usage;
+        if (!strcmp(argv[i], "--socket")) path = argv[i+1];
+        else if (!strcmp(argv[i], "--runtime")) library = argv[i+1];
+        else if (!strcmp(argv[i], "--models")) directory = argv[i+1];
+        else if (!strcmp(argv[i], "--mode") && parse_mode(argv[i+1], &mode)) continue;
+        else goto usage;
+    }
+    if (!library || !directory || !path) goto usage;
+    signal(SIGPIPE, SIG_IGN);
+    Model *model = model_open(library, directory);
+    if (!model) return 1;
+    Detector *d = detector_new(model, mode, history, path);
+    if (!d) { model_close(model); return 1; }
+    FILE *in = request(path, "{\"v\":1,\"id\":1,\"cmd\":\"subscribe_listener\",\"args\":{}}\n", 0);
+    int rc = -1;
+    if (in) {
+        rc = listen_live(d, in);
+        fclose(in);
+    }
+    if (rc) fputs("waked: stream failure\n", stderr);
+    detector_free(d);
+    model_close(model);
+    return rc ? 1 : 0;
+usage:
+    fputs("usage: waked --runtime LIB --models DIR --socket PATH "
+          "[--mode combined|full|tracks|replay|center|spatial]\n", stderr);
+    return 2;
+}

@@ -2,9 +2,10 @@
 
 Use this prototype to hear what each beam picks up, choose the direction that
 said a wake word and replay exactly the same microphone data after a DSP change.
-All capture, tracking, keyword matching and beamforming run in one native
-process on the machine that has the microphones. A browser opens a saved
-report offline. Closing the browser has no effect on the audio pipeline.
+Two native processes run locally. `audiod` owns capture, tracking, directional
+audio and a three-second microphone history. `waked` runs the trained Alexa
+model and reports who spoke. [Listen and evaluate](eval/ALEXA.md) covers the
+measured tradeoffs. The browser plays saved reports offline.
 
 This is an experimental tool. LibreEcho already has a playback service named
 `libreecho-audiod`. Keep it running. This binary has its own path and private
@@ -62,7 +63,62 @@ template and in the mixture. Test independent utterances, acoustic reflections,
 music and false wakes on real recordings before drawing conclusions about
 wake accuracy or room performance.
 
-## Signal path
+## Live signal path
+
+```mermaid
+flowchart LR
+  T["tinycap · seven microphones"] --> A["audiod"]
+  A --> R["Rolling raw history · 3 s"]
+  A --> S["Isolated mono streams · one per ID"]
+  A --> D["Center and background-suppressed discovery audio"]
+  S --> W["waked · Alexa per stream"]
+  D --> W
+  W -->|Request by bearing and end sample| R
+  R -->|Mono history rendered by audiod| W
+  W -->|Wake event| G["Future agentd consumer"]
+  G -->|Subscribe by ID or direction| A
+  A -->|Command audio| G
+```
+
+The listener gets a fixed-size [versioned packet](listener.h) each 16 ms
+over `subscribe_listener`. The center and source streams correspond to
+`sample`. The discovery stream finishes one hop later and represents
+`sample - 256`. Its bearing comes from spatial evidence in the recent
+audio. Each stream has independent model history and speech gating.
+A new track obtains a mono prefix using `get_history` on a second connection.
+Only `audiod` knows microphone geometry and beamforming weights.
+
+The default `combined` listener also runs when there are zero IDs.
+It merges simultaneous detections for 160 ms and emits one JSON line.
+The spatial stream gets first choice of bearing, then a confirming source,
+then a directional scan on a center-only detection. An unassigned wake
+has `source_id: null`. An unresolved direction has `azimuth_deg: null`.
+Confidence is the winning model score. It is uncalibrated.
+
+```json
+{"type":"wake","sample":62720,"emitted_sample":65280,"path":"spatial","source_id":2,"azimuth_deg":145,"confidence":0.97}
+```
+
+A downstream process can open its own connection while the listener keeps
+running. It can also request history before the wake decision to recover
+the first words of the command. The following calls use [client.py](client.py).
+Use each subscription as a context manager and consume the iterator it yields.
+
+| Call | Result |
+| --- | --- |
+| `subscribe_source(path, id=2)` | Mono PCM16 for that ID until it expires |
+| `subscribe_direction(path, azimuth=145)` | Beam at any integer bearing, including untracked directions |
+| `subscribe_direction(path, azimuth=145, follow=True)` | Start near the wake bearing, freeze the background and follow nearby speech |
+| `subscribe_raw(path)` | Original nine lanes, including seven microphone channels |
+| `get_history(path, duration=3)` | Up to three seconds of raw audio from this capture session |
+| `get_history(path, duration=1, azimuth=145, end=65280)` | Mono delay-and-sum history ending just before that sample |
+
+A history-only request cannot start capture. Unavailable intervals return
+empty bytes. Times for the listener and history are on the shared 16 kHz
+session clock. Active streams are 256 frames per block. A fixed or following
+beam needs a hop of lookahead. No downstream agent or cloud calls are included.
+
+## Record and replay signal path
 
 ```mermaid
 flowchart LR
@@ -96,7 +152,7 @@ flowchart LR
   amplification. A soft mask compares the measured wavefront against each
   direction per frequency bin. There is no semantic TV classifier or playback
   echo cancellation. A TV saying the word can win.
-- **Wake** compares 18 spectral bands against an isolated word with dynamic
+- **Offline template matching** compares 18 spectral bands against an isolated word with dynamic
   time warping. The default similarity threshold is 0.82 with a 0.035 margin
   over the runner-up. Adjust with `--threshold`. This is an acoustic template
   experiment. It provides no identity or authentication guarantee.
@@ -177,7 +233,7 @@ mkdir -m 700 sessions/private
 ./audiod serve --socket sessions/private/sources.sock
 ```
 
-One local consumer receives two things on the same Unix socket. Both use a
+Each legacy `stream_sources` consumer receives two outputs. Both use a
 zero-based 16 kHz sample counter scoped to the connection.
 
 1. **Source events.** `source_added` arrives before the first audio for a
@@ -229,11 +285,12 @@ bytes of mono PCM16LE per source in header order. The next header starts
 immediately. Audio can contain newlines. Use the ID when the list changes.
 The service buffers one raw hop for alignment with the processed audio.
 
-The foreground service accepts one consumer at a time. It opens tinycap after
-the request and writes no recordings. Disconnect, mute, lost status, capture
-failure or a blocked writer ends the stream. On shutdown it retires remaining
-IDs when possible. Treat EOF as removal of all IDs and discard any incomplete
-block. Reconnecting starts fresh. Use Ctrl-C to stop.
+The foreground service shares one tinycap process across up to 12 private
+connections. It never saves live audio to disk. Slow readers are disconnected
+individually. Mute, lost status, capture loss, or the last live disconnect
+ends the session and discards history and IDs. Treat EOF as the end of all
+tracks and discard any incomplete block. Reconnect the listener after a new
+session is permitted. The live service ignores the legacy `--keyword` flag.
 
 ## Build and validation
 

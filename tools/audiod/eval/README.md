@@ -1,5 +1,11 @@
 # Compare audiod and arrayd
 
+For continuous detection without a supplied wake time, see the
+[Alexa evaluation and listening player](ALEXA.md). It tests source history,
+untracked speakers and the SNR of the command selected by the trained model.
+
+## Earlier marker experiment
+
 [The recorded results](RESULTS.md) favour Claude's `arrayd` for picking the
 wake speaker and its optional MVDR beam for separating that voice from noise.
 For an application that receives every source, the results are closer. Claude

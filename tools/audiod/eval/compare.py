@@ -39,7 +39,8 @@ def build(other, tmp):
         data = (other / 'src' / name).read_bytes()
         (src / name).write_bytes(data)
         files[name] = digest(data)
-    for name in ('beam.c', 'beam.h', 'eval/driver.c', 'eval/compare.py', 'eval/rooms.py'):
+    for name in ('beam.c', 'beam.h', 'fft.h', 'spatial.c', 'spatial.h', 'ears.c', 'ears.h',
+                 'listener.h', 'eval/replay.c', 'eval/driver.c', 'eval/compare.py', 'eval/rooms.py'):
         files[name] = digest((HERE.parent / name).read_bytes())
     common = ['cc', '-O3', '-std=c11', '-D_POSIX_C_SOURCE=200809L', '-D_DARWIN_C_SOURCE',
               '-I', src, src/'ar_math.c', src/'ar_array.c']
