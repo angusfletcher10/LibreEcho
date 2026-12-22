@@ -17,8 +17,8 @@ $(DIR)/viewer.h: viewer.html
 	python3 -c 'import pathlib,sys; b=pathlib.Path(sys.argv[1]).read_bytes(); print("static const unsigned char viewer[] = {", ",".join(map(str,b)), "};")' $< > $@
 
 ORT_INCLUDE ?= build/ort/include
-WAKE = wake/model.c wake/detect.c
-WAKE_HEADERS = wake/model.h wake/detect.h listener.h $(ORT_INCLUDE)/onnxruntime_c_api.h
+WAKE = wake/model.c wake/detect.c wake/hybrid.c
+WAKE_HEADERS = wake/model.h wake/detect.h wake/hybrid.h listener.h $(ORT_INCLUDE)/onnxruntime_c_api.h
 waked: $(DIR)/waked
 wake-replay: $(DIR)/wake-replay
 
@@ -28,7 +28,7 @@ $(DIR)/waked: wake/main.c $(WAKE) $(WAKE_HEADERS)
 
 $(DIR)/wake-replay: eval/replay.c $(WAKE) $(EARS) $(WAKE_HEADERS) $(HEADERS)
 	mkdir -p $(DIR)
-	$(CC) $(CFLAGS) $(WARN) -I$(ORT_INCLUDE) eval/replay.c $(WAKE) $(EARS) $(LDFLAGS) -ldl -lm -o $@
+	$(CC) $(CFLAGS) $(WARN) -I$(ORT_INCLUDE) eval/replay.c $(WAKE) $(EARS) $(LDFLAGS) -pthread -ldl -lm -o $@
 
 test:
 	cd ../.. && python3 -B -m unittest tools.test_audiod -v
@@ -41,6 +41,6 @@ scorecard:
 	python3 -B -m eval.paired --report eval/paired-results.csv
 
 test-waked: waked wake-replay
-	cd ../.. && ORT_LIB="$(abspath $(ORT_LIB))" python3 -B -m unittest tools.test_audiod.Audiod.check_alexa_live tools.audiod.eval.check_listener -v
+	cd ../.. && ORT_LIB="$(abspath $(ORT_LIB))" python3 -B -m unittest tools.test_audiod.Audiod.check_alexa_live tools.test_audiod.Audiod.check_hybrid_live tools.audiod.eval.check_listener -v
 
 .PHONY: all test test-waked waked wake-replay evaluate scorecard

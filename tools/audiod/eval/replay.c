@@ -165,12 +165,15 @@ int main(int argc, char **argv)
     if (raw && !beam) return 1;
     Ears *ears = ears_new(beam);
     if (!ears) return 1;
-    if (mode != SPATIAL && mode != COMBINED) ears_disable_discovery(ears);
+    if (mode != SPATIAL && mode != COMBINED && mode != HYBRID) ears_disable_discovery(ears);
     Session s = {ears,beam};
     Detector *d = detector_new(model, mode, history, &s);
     if (!d) return 1;
     if (raw) detector_set_hold(d,hold);
     int rc = raw ? raw_capture(d,&s) : offline(d, ears);
+    Work w = detector_work(d);
+    fprintf(stderr,"discovery=%" PRIu64 " extra=%" PRIu64 " starts=%" PRIu64 "\n",
+            w.discovery,w.extra,w.starts);
     detector_free(d);
     ears_free(ears);
     free(beam);

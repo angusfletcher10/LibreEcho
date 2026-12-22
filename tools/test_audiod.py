@@ -53,6 +53,14 @@ class Evaluation(unittest.TestCase):
                    SOURCE/'eval/test_snr.c', SOURCE/'beam.c', '-lm', '-o', binary)
             invoke(binary)
 
+    def test_hybrid_overload_preserves_discovery_and_resets_the_extra_stream(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp)/'test-hybrid'
+            invoke('cc', '-O2', '-std=c11', '-Wall', '-Wextra', '-Werror',
+                   SOURCE/'eval/test_hybrid.c', SOURCE/'wake/hybrid.c',
+                   SOURCE/'wake/detect.c', '-pthread', '-lm', '-o', binary)
+            invoke(binary)
+
     def test_level_changes_are_not_noise_reduction(self):
         rng = np.random.default_rng(53)
         voice, noise = rng.standard_normal((2, 16000))
@@ -442,6 +450,12 @@ for i in range(0, len(data), step):
         self.assertTrue(ids)
 
     def check_alexa_live(self):
+        self.check_alexa_stream(False)
+
+    def check_hybrid_live(self):
+        self.check_alexa_stream(True)
+
+    def check_alexa_stream(self, hybrid):
         # Invoked by make test-waked with the pinned local assets.
         from tools.audiod.eval import rooms
         import os
@@ -449,10 +463,21 @@ for i in range(0, len(data), step):
         signal = np.zeros(5*RATE)
         word = rooms.read(SOURCE/'build/alexa-voices/Samantha-wake.wav')/32768
         signal[2*RATE:2*RATE+len(word)] = word
-        self.source.write_bytes(scene.pack(scene.project([(signal, 145)])))
+        sources = [(signal, 145)]
+        if hybrid:
+            sources.append((scene.tone(5, 185, 1.5)*.004, 25))
+        self.source.write_bytes(scene.pack(scene.project(sources)))
+        options = ['--mode', 'hybrid', '--stats'] if hybrid else []
         with self.serving() as path:
             result = invoke(SOURCE/'build/waked', '--socket', path,
-                            '--models', SOURCE/'build/oww', '--runtime', os.environ['ORT_LIB'])
+                            '--models', SOURCE/'build/oww', '--runtime', os.environ['ORT_LIB'],
+                            *options)
+        if hybrid:
+            work = dict(pair.split('=') for pair in result.stderr.decode().split())
+            self.assertGreater(int(work['extra']), 0)
+            self.assertLessEqual(int(work['extra']), int(work['discovery'])+1)
+            self.assertGreater(int(work['starts']), 0)
+            self.assertEqual(int(work['received']), len(signal)//HOP-1)
         events = [json.loads(line) for line in result.stdout.splitlines()]
         self.assertEqual(len(events), 1)
         e = events[0]

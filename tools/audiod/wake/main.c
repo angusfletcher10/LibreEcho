@@ -9,6 +9,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 static FILE *request(const char *path, const char *cmd, int finite)
@@ -75,10 +76,21 @@ enum { CAPACITY = 64 };
 typedef struct {
     Detector *detector;
     Listener queue[CAPACITY];
+    int64_t arrival[CAPACITY];
+    unsigned peak, maximum_ms;
+    uint64_t received, processed, over_period;
+    int stats;
     pthread_mutex_t lock;
     pthread_cond_t ready;
     int head, count, closed;
 } Live;
+
+static int64_t milliseconds(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC,&ts);
+    return (int64_t)ts.tv_sec*1000+ts.tv_nsec/1000000;
+}
 
 static void *consume(void *opaque)
 {
@@ -90,12 +102,20 @@ static void *consume(void *opaque)
             continue;
         }
         Listener p = live->queue[live->head];
+        int64_t arrival = live->arrival[live->head];
         live->head = (live->head+1)%CAPACITY;
         --live->count;
+        detector_backlog(live->detector,live->count);
         pthread_mutex_unlock(&live->lock);
         char event[256];
         detector_feed(live->detector, &p, event);
         pthread_mutex_lock(&live->lock);
+        if (live->stats) {
+            unsigned ms = (unsigned)(milliseconds()-arrival);
+            if (ms > live->maximum_ms) live->maximum_ms = ms;
+            live->over_period += ms > 80;
+            ++live->processed;
+        }
         if (*event && !live->closed) {
             fputs(event, stdout);
             fflush(stdout);
@@ -105,10 +125,11 @@ static void *consume(void *opaque)
     return NULL;
 }
 
-static int listen_live(Detector *d, FILE *in)
+static int listen_live(Detector *d, FILE *in, int stats)
 {
     static Live live = {.lock=PTHREAD_MUTEX_INITIALIZER, .ready=PTHREAD_COND_INITIALIZER};
     live.detector = d;
+    live.stats = stats;
     pthread_t worker;
     if (pthread_create(&worker, NULL, consume, &live)) return -1;
     Listener p;
@@ -122,7 +143,13 @@ static int listen_live(Detector *d, FILE *in)
         }
         if (rc <= 0) live.closed = 1;
         else {
-            live.queue[(live.head+live.count)%CAPACITY] = p;
+            int tail = (live.head+live.count)%CAPACITY;
+            live.queue[tail] = p;
+            if (stats) {
+                live.arrival[tail] = milliseconds();
+                ++live.received;
+                if ((unsigned)live.count+1 > live.peak) live.peak = live.count+1;
+            }
             ++live.count;
         }
         pthread_cond_signal(&live.ready);
@@ -130,6 +157,14 @@ static int listen_live(Detector *d, FILE *in)
         if (rc <= 0) break;
     }
     pthread_join(worker, NULL);
+    if (stats) {
+        Work w = detector_work(d);
+        fprintf(stderr,"received=%" PRIu64 " processed=%" PRIu64 " peak_queue=%u "
+                "max_ms=%u over_80ms=%" PRIu64 " discovery=%" PRIu64
+                " extra=%" PRIu64 " starts=%" PRIu64 " guarded=%" PRIu64 "\n",
+                live.received,live.processed,live.peak,live.maximum_ms,live.over_period,
+                w.discovery,w.extra,w.starts,w.guarded);
+    }
     return rc;
 }
 
@@ -137,13 +172,18 @@ int main(int argc, char **argv)
 {
     char *library = NULL, *directory = NULL, *path = NULL;
     Mode mode = COMBINED;
-    for (int i = 1; i < argc; i += 2) {
+    int stats = 0;
+    for (int i = 1; i < argc; ++i) {
+        if (!strcmp(argv[i], "--stats")) { stats = 1; continue; }
         if (i+1 == argc) goto usage;
         if (!strcmp(argv[i], "--socket")) path = argv[i+1];
         else if (!strcmp(argv[i], "--runtime")) library = argv[i+1];
         else if (!strcmp(argv[i], "--models")) directory = argv[i+1];
-        else if (!strcmp(argv[i], "--mode") && parse_mode(argv[i+1], &mode)) continue;
+        else if (!strcmp(argv[i], "--mode")) {
+            if (!parse_mode(argv[i+1], &mode)) goto usage;
+        }
         else goto usage;
+        ++i;
     }
     if (!library || !directory || !path) goto usage;
     signal(SIGPIPE, SIG_IGN);
@@ -155,7 +195,7 @@ int main(int argc, char **argv)
     FILE *in = request(path, "{\"v\":1,\"id\":1,\"cmd\":\"subscribe_listener\",\"args\":{}}\n", 0);
     int rc = -1;
     if (in) {
-        rc = listen_live(d, in);
+        rc = listen_live(d, in, stats);
         fclose(in);
     }
     if (rc) fputs("waked: stream failure\n", stderr);
@@ -164,6 +204,6 @@ int main(int argc, char **argv)
     return rc ? 1 : 0;
 usage:
     fputs("usage: waked --runtime LIB --models DIR --socket PATH "
-          "[--mode combined|full|tracks|replay|center|spatial]\n", stderr);
+          "[--mode combined|full|tracks|replay|center|spatial|hybrid] [--stats]\n", stderr);
     return 2;
 }

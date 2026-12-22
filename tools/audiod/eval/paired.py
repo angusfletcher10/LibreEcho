@@ -17,9 +17,9 @@ HERE = Path(__file__).resolve().parent
 PREVIOUS = HERE.parents[2]/'docs/plans/chatgpt/audio-replay.csv'
 BUILD = HERE.parent/'build'
 FIXTURES = '5a76b9bf4476f9672729794c0c8ed197a892fd34d510377d6635974a13f4e9ef'
-MODES = ('combined', 'spatial')
+MODES = ('combined', 'spatial', 'hybrid')
 SYSTEMS = {'stock': 'LibreEcho', 'array': 'Claude', 'base': 'Previous',
-           'combined': 'Combined', 'spatial': 'Discovery', 'filter': 'Extra filter'}
+           'combined': 'Full', 'spatial': 'Discovery', 'hybrid': 'Hybrid', 'filter': 'Extra filter'}
 
 
 def index(rows):
@@ -84,6 +84,7 @@ def measure(task, runtime, focus):
                                 input=room.raw.tobytes(), capture_output=True,
                                 check=True, timeout=45)
         events = [json.loads(line) for line in result.stdout.splitlines()]
+        work = dict(pair.split('=') for pair in result.stderr.decode().splitlines()[-1].split())
         start, end = meta['start'], meta['end']
         score = wakes.score(events, start, end, meta['angle'], 256)
         hit = next((e for e in events if start <= e['sample'] <= end+16000
@@ -96,7 +97,9 @@ def measure(task, runtime, focus):
                        coverage=audio.get('coverage'), extras=score['extra'],
                        delay_ms=score['latency_ms'], snr_gain_db=audio.get('snr_gain'),
                        si_sdr_gain_db=audio.get('sdr_gain'), held=int(bool(hit and hit['held'])),
-                       growth_rank=hit and hit['growth_rank'], path=hit and hit['path'])
+                       growth_rank=hit and hit['growth_rank'], path=hit and hit['path'],
+                       discovery_blocks=int(work['discovery']), extra_blocks=int(work['extra']),
+                       starts=int(work['starts']))
         row.update({mode+'_'+name: value for name, value in metrics.items()})
     return row
 
@@ -125,6 +128,18 @@ def summarize(rows):
                 return statistics.median(float(r[path+'_snr_gain_db']) for r in paired)
             print(f'{SYSTEMS[name]} vs stock on {len(paired)} common wakes, median SNR gain '
                   f'{gain(name):+.2f} vs {gain("stock"):+.2f} dB')
+    for name in MODES:
+        discovery = sum(int(r[name+'_discovery_blocks']) for r in rows)
+        extra = sum(int(r[name+'_extra_blocks']) for r in rows)
+        seconds = sum(float(r['seconds']) for r in rows)
+        print(f'{SYSTEMS[name]} scored {(discovery+extra)/seconds:.2f} Alexa blocks/s '
+              f'({discovery} discovery, {extra} additional)')
+    common = [r for r in rows if all(int(r[m+'_wake']) for m in ('stock', *MODES))]
+    if common:
+        print(f'Median SNR gain on the same {len(common)} wakes across all four listeners')
+        for name in ('stock', *MODES):
+            gain = statistics.median(float(r[name+'_snr_gain_db']) for r in common)
+            print(f'{SYSTEMS[name]:12} {gain:+.2f} dB')
 
 
 def main():

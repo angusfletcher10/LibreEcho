@@ -1,4 +1,5 @@
 """Host integration checks with the real, pinned Alexa networks."""
+import json
 import os
 import subprocess
 import unittest
@@ -30,6 +31,46 @@ class Listener(unittest.TestCase):
 
     def listen(self, mode):
         return wakes.detect(self.cmd, mode, wakes.wire(self.raw, self.data))
+
+    def hybrid(self):
+        result = subprocess.run([*self.cmd, '--mode', 'hybrid', '--stdin'],
+                                input=wakes.wire(self.raw, self.data),
+                                capture_output=True, timeout=20, check=True)
+        work = dict(field.split('=') for field in result.stderr.decode().splitlines()[-1].split())
+        return [json.loads(line) for line in result.stdout.splitlines()], {
+            key: int(value) for key, value in work.items()}
+
+    def test_hybrid_keeps_discovery_without_an_id(self):
+        events, work = self.hybrid()
+        self.assertEqual(events, self.listen('spatial'))
+        self.assertIsNone(events[0]['source_id'])
+        self.assertEqual(work['extra'], 0)
+        self.assertGreater(work['discovery'], 0)
+
+    def test_hybrid_requires_competition_and_isolates_histories(self):
+        # Only an isolated source hears Alexa. Neither growth nor the raw
+        # channels supply evidence. A steady tone is the competing source.
+        self.raw = np.zeros_like(self.raw)
+        self.data['tracks'][:, 0, 1] = (10, 355)
+        self.data['audio'][:, 0, 0] = self.pcm.reshape(-1, rooms.HOP)
+        self.assertEqual(self.hybrid()[1]['extra'], 0)
+        self.data['tracks'][:, 0, 2] = (17, 5)
+        tone = 700*np.sin(np.arange(self.length)*2*np.pi*420/rooms.RATE)
+        self.data['audio'][:, 1, 0] = tone.reshape(-1, rooms.HOP)
+        self.assertEqual(self.hybrid()[1]['extra'], 0)  # wrap around north
+        self.data['tracks'][:, 0, 2, 1] = 120
+        self.assertFalse(self.listen('spatial'))
+        events, work = self.hybrid()
+        self.assertEqual([(e['source_id'], e['path']) for e in events], [(10, 'source')])
+        self.assertGreater(work['extra'], 0)
+        self.assertLess(work['extra'], work['discovery']//2)
+        self.assertEqual(work['starts'], 1)
+        # Reordering slots must preserve history. Replacing the ID must not.
+        self.data['tracks'][140:, 0, 1:3] = [(17, 120), (10, 355)]
+        self.data['audio'][140:, :2, 0] = self.data['audio'][140:, 1::-1, 0].copy()
+        self.assertEqual(self.hybrid()[0], events)
+        self.data['tracks'][140:, 0, 2, 0] = 99
+        self.assertFalse(self.hybrid()[0])
 
     def test_untracked_and_duplicate_suppression(self):
         self.assertEqual(self.listen('tracks'), [])

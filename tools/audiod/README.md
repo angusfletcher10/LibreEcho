@@ -8,9 +8,10 @@ model and reports who spoke. [Listen and evaluate](eval/ALEXA.md) covers the
 measured tradeoffs. The browser plays saved reports offline.
 
 Run `make scorecard` for the 232-clip comparison with stock LibreEcho.
-See the [Dot timing results](eval/PAIRED.md). Run `make evaluate` to replay both listener modes
-with the local evaluation cache. The combined listener exceeded the Dot's
-real-time budget. The smaller `--mode spatial` ran in real time on three clips.
+See the [Dot timing results](eval/PAIRED.md). Run `make evaluate` to replay
+the three listener modes with the local evaluation cache. The new
+`--mode hybrid` keeps discovery active and adds one competing source when
+needed. The default remains `combined` for comparison.
 
 This is an experimental tool. LibreEcho already has a playback service named
 `libreecho-audiod`. Keep it running. This binary has its own path and private
@@ -90,8 +91,36 @@ over `subscribe_listener`. The center and source streams correspond to
 `sample`. The discovery stream finishes one hop later and represents
 `sample - 256`. Its bearing comes from spatial evidence in the recent
 audio. Each stream has independent model history and speech gating.
-A new track obtains a mono prefix using `get_history` on a second connection.
+In combined mode, a new track obtains a mono prefix using `get_history` on a second connection.
 Only `audiod` knows microphone geometry and beamforming weights.
+
+| Live option | Alexa model inputs |
+|---|---|
+| `--mode spatial` | One continuous discovery beam, including when there are no tracked sources |
+| `--mode hybrid` | Discovery plus at most one isolated source during competition |
+| `--mode combined` | Full comparison path with discovery, center, all sources and retrospective searches |
+
+In hybrid mode, two sources at least 40° apart must have recent audio
+above 32 RMS on the PCM16 scale. Every 80 ms, the listener compares each
+source's power with its moving background. It favors a rise of at least
+1.5× and weights directions ranked by `audiod`. This estimates competing
+sound. It cannot tell whether the second sound is a person or a TV.
+
+The extra listener stays with one ID for a 1.28 s window unless the ID
+disappears. Its independent Alexa model state runs on a second thread.
+The shared weights are loaded once. The two streams meet on the same
+audio clock after discovery's extra hop. Discovery wins coincident hits.
+For a late ID, discovery covers the onset. Hybrid skips the combined
+mode's retrospective work to avoid bursts of inference.
+
+When eight more 16 ms packets are waiting after a read, hybrid reserves
+the next five model blocks for discovery. Continuing pressure extends this
+pause. The extra listener starts with fresh history after any gap or ID
+change. This can cost an isolated-stream detection. The 64-packet queue
+still closes on overflow. Use `--stats` with any mode for packet counts,
+peak queue depth, maximum time from socket read through inference,
+packets exceeding 80 ms, model block counts and hybrid pauses on stderr.
+On disconnect, queued audio is discarded, including any trailing silence.
 
 The default `combined` listener also runs when there are zero IDs.
 It merges simultaneous detections for 160 ms and emits one JSON line.

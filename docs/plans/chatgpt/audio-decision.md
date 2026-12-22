@@ -1,10 +1,11 @@
 # Which audio system should the Echo Dot use?
 
 **Update after testing on the Dot** — [Implementation, stock comparison and device results](../../../tools/audiod/eval/PAIRED.md).
-The three additions left all 61 detections and 49 routed commands unchanged.
-The full listener overran its queue on the Dot. Discovery alone kept pace in
-short trials and routed 45 commands in replay. Keep stock enabled while
-testing the lighter listener. The rest of this document records the original decision.
+The hybrid listener keeps discovery active and runs one more Alexa detector
+when sources compete. In the paired replay it routed 52 commands, compared
+with 49 for full and 45 for discovery alone. Stock heard 12 of 128 wakes.
+Keep stock enabled while testing hybrid in the room. The rest of this
+document records the original decision.
 
 **Recommendation for the next prototype** — Build on the native `audiod` and `waked` pair. Keep its direction-following beam for conversation. Borrow Claude’s idea of ranking where sound just appeared and test whether it helps locate the speaker. Run the extra noise filter in parallel for measurement only until it passes a longer false-wake test.
 

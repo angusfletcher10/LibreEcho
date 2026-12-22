@@ -1,4 +1,5 @@
 #include "detect.h"
+#include "hybrid.h"
 #include <inttypes.h>
 #include <math.h>
 #include <stdio.h>
@@ -37,7 +38,22 @@ struct Detector {
     uint64_t decide, lockout;
     Hit beam, global, discovered;
     uint8_t growth[3];
+    Hybrid *hybrid;
+    int pending;
+    Work work;
 };
+
+Work detector_work(const Detector *d)
+{
+    return d->work;
+}
+
+void detector_backlog(Detector *d, unsigned queued_hops)
+{
+    /* One normal 80 ms inference can queue five packets. At eight
+     * waiting hops (128 ms) reserve the next 400 ms for discovery. */
+    if (d->hybrid && queued_hops >= 8) hybrid_pause(d->hybrid);
+}
 
 void detector_set_hold(Detector *d, HoldRequest hold)
 {
@@ -46,8 +62,8 @@ void detector_set_hold(Detector *d, HoldRequest hold)
 
 int parse_mode(const char *name, Mode *mode)
 {
-    const char *names[] = {"full", "tracks", "replay", "center", "spatial", "combined"};
-    for (int i = 0; i <= COMBINED; i++) {
+    const char *names[] = {"full", "tracks", "replay", "center", "spatial", "combined", "hybrid"};
+    for (int i = 0; i <= HYBRID; i++) {
         if (strcmp(name, names[i])) continue;
         *mode = (Mode)i;
         return 1;
@@ -65,12 +81,17 @@ Detector *detector_new(Model *model, Mode mode, HistoryRequest request, void *ct
         d->request = request;
         d->ctx = ctx;
         model_reset(model, &d->discovery.history);
+        if (mode == HYBRID && !(d->hybrid = hybrid_new(model))) {
+            free(d);
+            return NULL;
+        }
     }
     return d;
 }
 
 void detector_free(Detector *d)
 {
+    if (d) hybrid_free(d->hybrid);
     free(d);
 }
 
@@ -102,13 +123,9 @@ static int voice(Stream *s)
 
 /* All streams follow the same absolute 80 ms grid. Never let a single
  * high classifier score, or support on a different stream, trigger. */
-static void feed(Detector *d, Stream *s, uint64_t start, int angle,
-                 const int16_t pcm[HOP], uint64_t now, Hit *best)
+static void consider(Detector *d, Stream *s, uint64_t end, int angle,
+                     float score, uint64_t now, Hit *best)
 {
-    memcpy(s->pending+start%BLOCK, pcm, HOP*sizeof(int16_t));
-    uint64_t end = start+HOP;
-    if (end%BLOCK) return;
-    float score = model_score(d->model, &s->history, s->pending);
     s->last[0] = s->last[1];
     s->last[1] = s->last[2];
     s->last[2] = (Hit){score, voice(s), s->id, angle, end};
@@ -121,6 +138,18 @@ static void feed(Detector *d, Stream *s, uint64_t start, int angle,
     if (peak.score >= .55f && support >= 2 && peak.speech &&
         peak.sample >= d->lockout && now-peak.sample <= RECENT && peak.score > best->score)
         *best = peak;
+}
+
+static void feed(Detector *d, Stream *s, uint64_t start, int angle,
+                 const int16_t pcm[HOP], uint64_t now, Hit *best)
+{
+    memcpy(s->pending+start%BLOCK, pcm, HOP*sizeof(int16_t));
+    uint64_t end = start+HOP;
+    if (end%BLOCK) return;
+    if (s == &d->discovery) ++d->work.discovery;
+    else ++d->work.extra;
+    float score = model_score(d->model, &s->history, s->pending);
+    consider(d,s,end,angle,score,now,best);
 }
 
 /* Request a mono prefix aligned to the same 80 ms grid as live input.
@@ -169,7 +198,7 @@ static void emit(Detector *d, const Listener *p, uint64_t now, char event[256])
      * Growth alone can never wake, assign an unheard track or defeat a
      * substantially stronger detection. Preserve discovery when it agrees. */
     int rank = -1;
-    if ((d->mode == COMBINED || d->mode == SPATIAL) && hit.angle >= 0) {
+    if ((d->mode == COMBINED || d->mode == SPATIAL || d->hybrid) && hit.angle >= 0) {
         float minimum = hit.score-.10f;
         for (int j = 0; j < 3 && d->growth[j]; j++) {
             int direction = 10*(d->growth[j]-1);
@@ -207,7 +236,7 @@ void detector_feed(Detector *d, const Listener *p, char event[256])
 {
     event[0] = 0;
     uint64_t now = p->sample+HOP;
-    if (p->sample && (d->mode == COMBINED || d->mode == SPATIAL))
+    if (p->sample && (d->mode == COMBINED || d->mode == SPATIAL || d->hybrid))
         feed(d, &d->discovery, p->sample-HOP, p->bearing, p->discovery, now, &d->discovered);
     if (d->mode == FULL || d->mode == CENTER_ONLY || d->mode == COMBINED)
         feed(d, &d->center, p->sample, -1, p->center, now, &d->global);
@@ -216,7 +245,27 @@ void detector_feed(Detector *d, const Listener *p, char event[256])
     if (d->beam.id && !contains(p, d->beam.id)) d->beam.id = 0;
     for (int k = 0; k < SOURCES; k++)
         if (!contains(p, d->tracks[k].id)) d->tracks[k].id = 0;
-    for (int i = 0; d->mode != CENTER_ONLY && d->mode != SPATIAL && i < p->count; i++) {
+    /* Discovery has one extra hop of lookahead. Score the selected source
+     * concurrently and collect on the matching discovery block. */
+    if (d->hybrid) {
+        if (d->pending) {
+            const Assist *a = hybrid_finish(d->hybrid);
+            Stream *s = &d->tracks[0];
+            if (a->fresh || s->id != a->id) {
+                *s = (Stream){.id=a->id};
+                ++d->work.starts;
+            }
+            if (contains(p,a->id)) {
+                memcpy(s->pending,a->pcm,sizeof(a->pcm));
+                consider(d,s,p->sample,a->angle,a->score,now,&d->beam);
+            }
+        }
+        int submission = hybrid_push(d->hybrid,p);
+        d->pending = submission > 0;
+        d->work.guarded += submission < 0;
+        d->work.extra += d->pending;
+    }
+    for (int i = 0; !d->hybrid && d->mode != CENTER_ONLY && d->mode != SPATIAL && i < p->count; i++) {
         Stream *s = NULL;
         for (int k = 0; k < SOURCES; k++) {
             if (d->tracks[k].id == p->id[i]) { s = &d->tracks[k]; break; }
