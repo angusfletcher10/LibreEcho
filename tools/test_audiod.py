@@ -5,7 +5,9 @@ from contextlib import contextmanager, ExitStack
 import io
 import json
 from pathlib import Path
+import queue
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -433,7 +435,6 @@ for i in range(0, len(data), step):
         self.device()
         pcm = scene.project([(scene.tone(1, 180, 2)*.05, 95)])
         self.source.write_bytes(scene.pack(pcm))
-        import struct
         layout = struct.Struct('<Q12i')
         with self.serving() as path, source_client._request(path, 'subscribe_listener', {}, 4) as f:
             blocks = list(source_client._blocks(f, 3128))
@@ -448,6 +449,132 @@ for i in range(0, len(data), step):
             self.assertTrue(np.array_equal(samples[0], np.rint(pcm[start:start+HOP, 6]*32768)))
             self.assertFalse(samples[2+count:].any())
         self.assertTrue(ids)
+
+    @contextmanager
+    def ring(self, *options):
+        path, led = self.work/'ring.sock', self.work/'led.sock'
+        status = dict(brightness=70, profiles={'listening': {'brightness': 60}},
+                      visualizer_enabled=True, listening_direction=True,
+                      pattern_active=False, meter_active=False, animation_active=False,
+                      visualizer_active=False, visualizer_owner='')
+        actions = queue.Queue()
+        stop = threading.Event()
+
+        def respond():
+            while not stop.is_set():
+                try:
+                    client, _ = server.accept()
+                except socket.timeout:
+                    continue
+                with client:
+                    client.settimeout(.5)
+                    request = json.loads(client.recv(512))
+                    if request['cmd'] != 'status':
+                        self.assertEqual(request['cmd'], 'visualizer')
+                        args = request['args']
+                        active = args['action'] == 'frame'
+                        if active or args['owner'] == status['visualizer_owner']:
+                            status.update(visualizer_active=active,
+                                          visualizer_owner=args['owner'] if active else '')
+                        actions.put(args)
+                    response = dict(v=1, id=1, ok=True, data=status)
+                    try:
+                        client.sendall((json.dumps(response, separators=(',', ':'))+'\n').encode())
+                    except BrokenPipeError:
+                        continue
+
+        with socket.socket(socket.AF_UNIX) as server, ThreadPoolExecutor(1) as pool:
+            server.bind(str(led))
+            server.listen()
+            server.settimeout(.05)
+            replies = pool.submit(respond)
+            try:
+                with subprocess.Popen([self.bin.parent/'ringd', '--socket', path,
+                                       '--led', led, *options]) as proc:
+                    try:
+                        for _ in range(200):
+                            if path.is_socket() or proc.poll() is not None:
+                                break
+                            time.sleep(.01)
+                        self.assertTrue(path.is_socket())
+                        yield path, status, actions
+                    finally:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            raise
+                    self.assertEqual(proc.returncode, 0)
+            finally:
+                stop.set()
+                replies.result(timeout=1)
+        self.assertFalse(path.exists())
+
+    @staticmethod
+    def send_ring(sock, angles=(), wake=-1, age=0, end=False):
+        timestamp = time.clock_gettime_ns(time.CLOCK_MONOTONIC)//1_000_000 - age
+        sock.send(struct.pack('<q8i', timestamp, 0x52494e01, -1 if end else len(angles),
+                              *angles, *([0]*(4-len(angles))), wake, 0))
+
+    def test_ring_tracks_wake_and_release(self):
+        with self.ring() as (path, status, actions), socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+            sock.connect(str(path))
+            sock.send(b'incomplete')
+            self.send_ring(sock, [360])
+            self.send_ring(sock, [105], age=500)
+            self.send_ring(sock, wake=100, age=-1000)
+            with self.assertRaises(queue.Empty):
+                actions.get(timeout=.12)
+            self.send_ring(sock, [0, 105])
+            frame = actions.get(timeout=1)
+            levels = bytes.fromhex(frame['levels'])
+            self.assertEqual([i for i, v in enumerate(levels) if v], [2, 10, 11])
+            self.assertEqual(levels[10], levels[11])
+            # A wake can arrive before the speaker becomes a track.
+            self.send_ring(sock, [105], wake=310)
+            # Reset the stock visualizer's beat detector on this transition.
+            self.assertEqual(actions.get(timeout=1), dict(action='stop', owner=frame['owner']))
+            cue = actions.get(timeout=1)
+            levels = bytes.fromhex(cue['levels'])
+            self.assertGreater(levels[9], levels[2])
+            self.assertGreater(cue['brightness'], frame['brightness'])
+            self.assertLessEqual(cue['brightness'], 60)
+            self.send_ring(sock, end=True)
+            self.assertEqual(actions.get(timeout=1), dict(action='stop', owner=frame['owner']))
+            self.send_ring(sock, wake=-2)
+            diffuse = bytes.fromhex(actions.get(timeout=1)['levels'])
+            self.assertEqual(len(set(diffuse)), 1)
+            self.assertGreater(diffuse[0], 0)
+            # A vanished publisher must clear even an active pulse.
+            for _ in range(12):
+                if actions.get(timeout=1)['action'] == 'stop':
+                    break
+            else:
+                self.fail('stale display remained active')
+
+    def test_ring_defers_to_system_and_music(self):
+        with self.ring('--reverse', '--offset', '30') as (path, status, actions), \
+                socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+            sock.connect(str(path))
+            status['meter_active'] = True
+            self.send_ring(sock, [135], wake=0)
+            with self.assertRaises(queue.Empty):
+                actions.get(timeout=.12)
+            status['meter_active'] = False
+            self.send_ring(sock, [135])
+            frame = actions.get(timeout=1)
+            self.assertEqual(bytes.fromhex(frame['levels']).index(195), 7)
+            status.update(visualizer_active=True, visualizer_owner='music')
+            self.send_ring(sock, [135])
+            self.assertEqual(actions.get(timeout=1), dict(action='stop', owner=frame['owner']))
+            self.assertEqual(status['visualizer_owner'], 'music')
+            with self.assertRaises(queue.Empty):
+                actions.get(timeout=.12)
+            status.update(visualizer_active=False, visualizer_owner='')
+            self.send_ring(sock, [135])
+            self.assertEqual(actions.get(timeout=1)['action'], 'frame')
+        self.assertEqual(actions.get(timeout=1)['action'], 'stop')
 
     def check_alexa_live(self):
         self.check_alexa_stream(False)
@@ -468,10 +595,15 @@ for i in range(0, len(data), step):
             sources.append((scene.tone(5, 185, 1.5)*.004, 25))
         self.source.write_bytes(scene.pack(scene.project(sources)))
         options = ['--mode', 'hybrid', '--stats'] if hybrid else []
-        with self.serving() as path:
+        with self.serving() as path, ExitStack() as stack:
+            # A missing display must not block inference. In hybrid mode
+            # exercise the complete path through ringd to the mock ledd.
+            ring = self.work/'missing.sock'
+            if hybrid:
+                ring, _, actions = stack.enter_context(self.ring())
             result = invoke(SOURCE/'build/waked', '--socket', path,
                             '--models', SOURCE/'build/oww', '--runtime', os.environ['ORT_LIB'],
-                            *options)
+                            '--ring', ring, *options)
         if hybrid:
             work = dict(pair.split('=') for pair in result.stderr.decode().split())
             self.assertGreater(int(work['extra']), 0)
@@ -486,6 +618,15 @@ for i in range(0, len(data), step):
         self.assertLessEqual(compare.error(e['azimuth_deg'], 145), 20)
         self.assertGreaterEqual(e['confidence'], .55)
         self.assertTrue(e['held'])
+        if hybrid:
+            frames = [actions.get_nowait() for _ in range(actions.qsize())]
+            self.assertEqual(frames[-1]['action'], 'stop')
+            levels = [bytes.fromhex(f['levels']) for f in frames if f['action'] == 'frame']
+            self.assertTrue(any(max(row) == 195 for row in levels))
+            peaks = [i for row in levels for i, level in enumerate(row) if level == 255]
+            self.assertTrue(peaks)
+            for pixel in peaks:
+                self.assertLessEqual(compare.error(45+30*pixel, e['azimuth_deg']), 15)
 
     def test_hold_and_release(self):
         for seconds in (-.1, 30.01, float('nan'), True):

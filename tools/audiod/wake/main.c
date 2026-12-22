@@ -1,5 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "detect.h"
+#include "../ring.h"
+#include <fcntl.h>
 #include <inttypes.h>
 #include <pthread.h>
 #include <signal.h>
@@ -9,7 +11,6 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/time.h>
-#include <time.h>
 #include <unistd.h>
 
 static FILE *request(const char *path, const char *cmd, int finite)
@@ -80,16 +81,23 @@ typedef struct {
     unsigned peak, maximum_ms;
     uint64_t received, processed, over_period;
     int stats;
+    int ring;
+    struct sockaddr_un address;
+    RingUpdate latest;
     pthread_mutex_t lock;
     pthread_cond_t ready;
     int head, count, closed;
 } Live;
 
-static int64_t milliseconds(void)
+/* Publish only metadata, with no blocking connect or reply. A missing or
+ * busy display must never add backpressure to the inference queue. */
+static void publish(Live *live, int wake)
 {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC,&ts);
-    return (int64_t)ts.tv_sec*1000+ts.tv_nsec/1000000;
+    if (live->ring < 0) return;
+    live->latest.wake = wake;
+    live->latest.sent_ms = ring_now();
+    (void)sendto(live->ring,&live->latest,sizeof(live->latest),0,
+                 (struct sockaddr *)&live->address,sizeof(live->address));
 }
 
 static void *consume(void *opaque)
@@ -108,15 +116,16 @@ static void *consume(void *opaque)
         detector_backlog(live->detector,live->count);
         pthread_mutex_unlock(&live->lock);
         char event[256];
-        detector_feed(live->detector, &p, event);
+        int angle = detector_feed(live->detector, &p, event);
         pthread_mutex_lock(&live->lock);
         if (live->stats) {
-            unsigned ms = (unsigned)(milliseconds()-arrival);
+            unsigned ms = (unsigned)(ring_now()-arrival);
             if (ms > live->maximum_ms) live->maximum_ms = ms;
             live->over_period += ms > 80;
             ++live->processed;
         }
         if (*event && !live->closed) {
+            publish(live,angle >= 0 ? angle : NO_BEARING);
             fputs(event, stdout);
             fflush(stdout);
         }
@@ -125,13 +134,28 @@ static void *consume(void *opaque)
     return NULL;
 }
 
-static int listen_live(Detector *d, FILE *in, int stats)
+static int listen_live(Detector *d, FILE *in, int stats, const char *path)
 {
     static Live live = {.lock=PTHREAD_MUTEX_INITIALIZER, .ready=PTHREAD_COND_INITIALIZER};
     live.detector = d;
     live.stats = stats;
+    live.ring = -1;
+    if (path) {
+        live.address.sun_family = AF_UNIX;
+        strcpy(live.address.sun_path,path);
+        live.latest.version = RING_V1;
+        live.ring = socket(AF_UNIX,SOCK_DGRAM,0);
+        if (live.ring < 0 || fcntl(live.ring,F_SETFL,O_NONBLOCK)) {
+            if (live.ring >= 0) close(live.ring);
+            live.ring = -1;
+            fputs("waked: directional display unavailable\n",stderr);
+        }
+    }
     pthread_t worker;
-    if (pthread_create(&worker, NULL, consume, &live)) return -1;
+    if (pthread_create(&worker, NULL, consume, &live)) {
+        if (live.ring >= 0) close(live.ring);
+        return -1;
+    }
     Listener p;
     int rc;
     for (uint64_t sample = 0;; sample = p.sample+LISTENER_HOP) {
@@ -141,12 +165,22 @@ static int listen_live(Detector *d, FILE *in, int stats)
             fputs("waked: inference queue overrun\n", stderr);
             rc = -1;
         }
-        if (rc <= 0) live.closed = 1;
-        else {
+        if (rc <= 0) {
+            live.closed = 1;
+            live.latest.count = RING_END;
+            publish(&live,NO_WAKE);
+        } else {
+            if (live.ring >= 0) {
+                int change = live.latest.count != p.count;
+                live.latest.count = p.count;
+                for (int i = 0; i < SOURCES; ++i)
+                    live.latest.angle[i] = i < p.count ? p.angle[i] : 0;
+                if (change || p.sample%(3*LISTENER_HOP) == 0) publish(&live,NO_WAKE);
+            }
             int tail = (live.head+live.count)%CAPACITY;
             live.queue[tail] = p;
             if (stats) {
-                live.arrival[tail] = milliseconds();
+                live.arrival[tail] = ring_now();
                 ++live.received;
                 if ((unsigned)live.count+1 > live.peak) live.peak = live.count+1;
             }
@@ -157,6 +191,7 @@ static int listen_live(Detector *d, FILE *in, int stats)
         if (rc <= 0) break;
     }
     pthread_join(worker, NULL);
+    if (live.ring >= 0) close(live.ring);
     if (stats) {
         Work w = detector_work(d);
         fprintf(stderr,"received=%" PRIu64 " processed=%" PRIu64 " peak_queue=%u "
@@ -171,12 +206,17 @@ static int listen_live(Detector *d, FILE *in, int stats)
 int main(int argc, char **argv)
 {
     char *library = NULL, *directory = NULL, *path = NULL;
+    const char *ring = NULL;
     Mode mode = COMBINED;
     int stats = 0;
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "--stats")) { stats = 1; continue; }
         if (i+1 == argc) goto usage;
         if (!strcmp(argv[i], "--socket")) path = argv[i+1];
+        else if (!strcmp(argv[i], "--ring")) {
+            ring = argv[i+1];
+            if (!*ring || strlen(ring) >= sizeof(((struct sockaddr_un *)0)->sun_path)) goto usage;
+        }
         else if (!strcmp(argv[i], "--runtime")) library = argv[i+1];
         else if (!strcmp(argv[i], "--models")) directory = argv[i+1];
         else if (!strcmp(argv[i], "--mode")) {
@@ -195,7 +235,7 @@ int main(int argc, char **argv)
     FILE *in = request(path, "{\"v\":1,\"id\":1,\"cmd\":\"subscribe_listener\",\"args\":{}}\n", 0);
     int rc = -1;
     if (in) {
-        rc = listen_live(d, in, stats);
+        rc = listen_live(d, in, stats, ring);
         fclose(in);
     }
     if (rc) fputs("waked: stream failure\n", stderr);
@@ -204,6 +244,6 @@ int main(int argc, char **argv)
     return rc ? 1 : 0;
 usage:
     fputs("usage: waked --runtime LIB --models DIR --socket PATH "
-          "[--mode combined|full|tracks|replay|center|spatial|hybrid] [--stats]\n", stderr);
+          "[--mode combined|full|tracks|replay|center|spatial|hybrid] [--ring PATH] [--stats]\n", stderr);
     return 2;
 }

@@ -2,9 +2,10 @@
 
 Use this prototype to hear what each beam picks up, choose the direction that
 said a wake word and replay exactly the same microphone data after a DSP change.
-Two native processes run locally. `audiod` owns capture, tracking, directional
+The native processes run locally. `audiod` owns capture, tracking, directional
 audio and a three-second microphone history. `waked` runs the trained Alexa
-model and reports who spoke. [Listen and evaluate](eval/ALEXA.md) covers the
+model and reports who spoke. Optional [`ringd`](#directional-led-ring)
+shows the tracked directions and highlights the wake. [Listen and evaluate](eval/ALEXA.md) covers the
 measured tradeoffs. The browser plays saved reports offline.
 
 Run `make scorecard` for the 232-clip comparison with stock LibreEcho.
@@ -82,6 +83,8 @@ flowchart LR
   W -->|Request by bearing and end sample| R
   R -->|Mono history rendered by audiod| W
   W -->|Wake event| G["Future agentd consumer"]
+  W -->|Track bearings and wake bearing| L["ringd"]
+  L -->|Transient levels| LED["LibreEcho ledd"]
   G -->|Subscribe by ID or direction| A
   A -->|Command audio| G
 ```
@@ -157,6 +160,49 @@ A history-only request cannot start capture. Unavailable intervals return
 empty bytes. Times for the listener and history are on the shared 16 kHz
 session clock. Active streams are 256 frames per block. A fixed or following
 beam needs a hop of lookahead. No downstream agent or cloud calls are included.
+
+## Directional LED ring
+
+On a 12-LED Dot, a steady marker follows each tracked source. Nearby
+directions can share a marker. When the trained model hears **Alexa**,
+the other markers dim and the wake direction pulses twice over 1.6 seconds.
+This works before the speaker has a track ID. A wake with no reliable
+direction pulses the entire ring. There is no guessed direction.
+
+Build with `make all waked` using the [local ONNX assets](eval/ALEXA.md).
+Run alongside [the private audio server](#serve-live-audio-without-recording)
+on the Dot, using the same account and mode-0700 directory. Use ARM builds
+and set `ORT_LIB` and `MODELS` to the local runtime library and Alexa model
+directory. When staging a separate musl runtime, run `waked` through its
+matching loader. Keep a single owner of the microphone device.
+
+```sh
+./ringd --socket sessions/private/ring.sock &
+display=$!
+./waked --socket sessions/private/sources.sock --mode hybrid \
+  --models "$MODELS" --runtime "$ORT_LIB" --ring sessions/private/ring.sock
+kill "$display"
+wait "$display"
+```
+
+`waked` forwards the bearings already supplied by `audiod`, plus its resolved
+wake. [Nonblocking local datagrams](ring.h) contain no audio. The ring
+receives a snapshot roughly every 48 ms and on a wake or track count change.
+It can restart independently. Disconnect or mute ends the display, and
+updates older than 250 ms expire. Without `--ring`, the listener sends nothing.
+
+`ringd` uses the existing `/run/libreecho/led.sock` visualizer. LibreEcho
+controls colors and smoothing. Enable both visualizer and listening direction
+in the LED settings. The client respects brightness limits and yields to
+system patterns, volume, sleep and other visualizers. Shutdown releases only
+its own frames. Use `--verbose` to inspect requested levels without recording.
+
+**Calibration.** The front (volume down) lies between pixels 10 and 11.
+The default pixel centers start at 45° and advance clockwise by 30°.
+Check speech from the front and both sides before trusting the microphone
+lane map. If motion is mirrored, try `--reverse`. Use `--offset 30` when
+the front reference reads 30° in the microphone coordinates. These flags
+affect the display only.
 
 ## Record and replay signal path
 
@@ -351,7 +397,10 @@ for voice-to-noise gains, speech distortion and direction accuracy.
 
 `make test` runs `python3 -B -m unittest tools.test_audiod -v` from the
 repository root. It uses a fake tinycap, a temporary Unix status socket and
-generated wavefronts. No microphone access is needed. For a standalone
+generated wavefronts. The ring tests use a simulated LED service to check
+multiple tracks, priority, calibration and cleanup. `make test-waked`
+also checks the trained hybrid Alexa event against the rendered direction.
+No microphone access is needed. For a standalone
 32-bit ARM Linux build with Zig 0.14.1 on the host, use the following command.
 
 ```sh

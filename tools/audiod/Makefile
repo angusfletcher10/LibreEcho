@@ -7,7 +7,13 @@ HEADERS = beam.h fft.h ears.h spatial.h listener.h
 SRC = main.c $(EARS) capture.c stream.c report.c
 BIN = $(DIR)/audiod
 
-all: $(BIN)
+all: $(BIN) ringd
+
+ringd: $(DIR)/ringd
+
+$(DIR)/ringd: ring/main.c ring.h listener.h
+	mkdir -p $(DIR)
+	$(CC) $(CFLAGS) $(WARN) ring/main.c $(LDFLAGS) -o $@
 
 $(BIN): $(SRC) $(HEADERS) session.h capture.h stream.h $(DIR)/viewer.h
 	$(CC) $(CFLAGS) $(WARN) -I$(DIR) $(SRC) $(LDFLAGS) -lm -o $@
@@ -22,7 +28,7 @@ WAKE_HEADERS = wake/model.h wake/detect.h wake/hybrid.h listener.h $(ORT_INCLUDE
 waked: $(DIR)/waked
 wake-replay: $(DIR)/wake-replay
 
-$(DIR)/waked: wake/main.c $(WAKE) $(WAKE_HEADERS)
+$(DIR)/waked: wake/main.c ring.h $(WAKE) $(WAKE_HEADERS)
 	mkdir -p $(DIR)
 	$(CC) $(CFLAGS) $(WARN) -I$(ORT_INCLUDE) wake/main.c $(WAKE) $(LDFLAGS) -pthread -ldl -lm -o $@
 
@@ -43,4 +49,4 @@ scorecard:
 test-waked: waked wake-replay
 	cd ../.. && ORT_LIB="$(abspath $(ORT_LIB))" python3 -B -m unittest tools.test_audiod.Audiod.check_alexa_live tools.test_audiod.Audiod.check_hybrid_live tools.audiod.eval.check_listener -v
 
-.PHONY: all test test-waked waked wake-replay evaluate scorecard
+.PHONY: all test test-waked waked wake-replay evaluate scorecard ringd

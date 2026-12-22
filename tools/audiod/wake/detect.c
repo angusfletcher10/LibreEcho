@@ -170,7 +170,7 @@ static int contains(const Listener *p, int id)
     return 0;
 }
 
-static void emit(Detector *d, const Listener *p, uint64_t now, char event[256])
+static int emit(Detector *d, const Listener *p, uint64_t now, char event[256])
 {
     Hit hit = d->beam.score ? d->beam : d->global;
     const char *path = d->beam.score ? "source" : "center";
@@ -230,9 +230,10 @@ static void emit(Detector *d, const Listener *p, uint64_t now, char event[256])
     d->lockout = hit.sample+COOLDOWN;
     d->decide = 0;
     d->beam = d->global = d->discovered = (Hit){0};
+    return hit.angle;
 }
 
-void detector_feed(Detector *d, const Listener *p, char event[256])
+int detector_feed(Detector *d, const Listener *p, char event[256])
 {
     event[0] = 0;
     uint64_t now = p->sample+HOP;
@@ -284,5 +285,6 @@ void detector_feed(Detector *d, const Listener *p, char event[256])
         memcpy(d->growth,p->growth,sizeof(d->growth));
         d->decide = now+MERGE;
     }
-    if (d->decide && now >= d->decide) emit(d, p, now, event);
+    if (d->decide && now >= d->decide) return emit(d, p, now, event);
+    return -1;
 }

@@ -17,6 +17,7 @@ Detector *detector_new(Model *model, Mode mode, HistoryRequest request, void *ct
 void detector_free(Detector *d);
 Work detector_work(const Detector *d);
 void detector_backlog(Detector *d, unsigned queued_hops);
-/* At most one event per hop. Output is empty or one complete JSON line. */
-void detector_feed(Detector *d, const Listener *p, char event[256]);
+/* At most one event per hop. Return the resolved bearing or -1. Output
+ * is empty or one complete JSON line, including wakes without a bearing. */
+int detector_feed(Detector *d, const Listener *p, char event[256]);
 #endif
