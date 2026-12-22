@@ -41,6 +41,18 @@ static int history(void *path, uint64_t end, int n, int angle, int16_t *out)
     return count;
 }
 
+static int hold(void *path, int id, unsigned ms)
+{
+    char cmd[128];
+    snprintf(cmd,sizeof(cmd),"{\"v\":1,\"id\":1,\"cmd\":\"hold_source\","
+             "\"args\":{\"id\":%d,\"ms\":%u}}\n",id,ms);
+    FILE *reply = request(path,cmd,1);
+    if (!reply) return -1;
+    int ok = fgetc(reply) == 1;
+    fclose(reply);
+    return ok ? 0 : -1;
+}
+
 static int read_packet(FILE *in, Listener *p, uint64_t expected)
 {
     size_t got = fread(p, 1, sizeof(*p), in);
@@ -48,6 +60,7 @@ static int read_packet(FILE *in, Listener *p, uint64_t expected)
     if (got != sizeof(*p) || p->version != LISTENER_V1 ||
         (expected && p->sample != expected) || p->sample%LISTENER_HOP ||
         p->count < 0 || p->count > SOURCES || p->bearing < 0 || p->bearing >= 360) return -1;
+    for (int i = 0; i < 3; i++) if (p->growth[i] > 36) return -1;
     for (int i = 0; i < p->count; ++i) {
         if (p->id[i] <= 0 || p->angle[i] < 0 || p->angle[i] >= 360) return -1;
         for (int j = 0; j < i; ++j) if (p->id[i] == p->id[j]) return -1;
@@ -138,6 +151,7 @@ int main(int argc, char **argv)
     if (!model) return 1;
     Detector *d = detector_new(model, mode, history, path);
     if (!d) { model_close(model); return 1; }
+    detector_set_hold(d,hold);
     FILE *in = request(path, "{\"v\":1,\"id\":1,\"cmd\":\"subscribe_listener\",\"args\":{}}\n", 0);
     int rc = -1;
     if (in) {

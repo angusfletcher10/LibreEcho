@@ -7,6 +7,11 @@ audio and a three-second microphone history. `waked` runs the trained Alexa
 model and reports who spoke. [Listen and evaluate](eval/ALEXA.md) covers the
 measured tradeoffs. The browser plays saved reports offline.
 
+Run `make scorecard` for the 232-clip comparison with stock LibreEcho.
+See the [Dot timing results](eval/PAIRED.md). Run `make evaluate` to replay both listener modes
+with the local evaluation cache. The combined listener exceeded the Dot's
+real-time budget. The smaller `--mode spatial` ran in real time on three clips.
+
 This is an experimental tool. LibreEcho already has a playback service named
 `libreecho-audiod`. Keep it running. This binary has its own path and private
 socket and does not replace any installed service. Production daemon changes
@@ -91,12 +96,17 @@ Only `audiod` knows microphone geometry and beamforming weights.
 The default `combined` listener also runs when there are zero IDs.
 It merges simultaneous detections for 160 ms and emits one JSON line.
 The spatial stream gets first choice of bearing, then a confirming source,
-then a directional scan on a center-only detection. An unassigned wake
+then a directional scan on a center-only detection. Another live source
+can win a close call if it independently detected Alexa within 0.10 of the
+winning score and lies within 20° of a higher-ranked growth direction.
+Growth alone cannot trigger a wake. An unassigned wake
 has `source_id: null`. An unresolved direction has `azimuth_deg: null`.
-Confidence is the winning model score. It is uncalibrated.
+Confidence is the winning model score. It is uncalibrated. `growth_rank` is
+one-based, with zero for no match. `held` confirms that the five-second
+request to retain the ID succeeded. A rejected hold still emits the wake.
 
 ```json
-{"type":"wake","sample":62720,"emitted_sample":65280,"path":"spatial","source_id":2,"azimuth_deg":145,"confidence":0.97}
+{"type":"wake","sample":62720,"emitted_sample":64000,"path":"spatial","source_id":2,"azimuth_deg":310,"confidence":0.991496,"growth_rank":1,"held":true}
 ```
 
 A downstream process can open its own connection while the listener keeps
@@ -107,6 +117,7 @@ Use each subscription as a context manager and consume the iterator it yields.
 | Call | Result |
 | --- | --- |
 | `subscribe_source(path, id=2)` | Mono PCM16 for that ID until it expires |
+| `hold_source(path, id=2, duration=5)` | Retain that active ID through pauses for up to 30 seconds. Use zero to release. |
 | `subscribe_direction(path, azimuth=145)` | Beam at any integer bearing, including untracked directions |
 | `subscribe_direction(path, azimuth=145, follow=True)` | Start near the wake bearing, freeze the background and follow nearby speech |
 | `subscribe_raw(path)` | Original nine lanes, including seven microphone channels |
@@ -241,10 +252,21 @@ zero-based 16 kHz sample counter scoped to the connection.
    `source_removed` arrives at the first sample without that track. A new
    occupant of the same tracking slot gets a fresh ID. Track IDs identify
    directions over time and make no claim about the identity of a speaker.
+   A hold delays expiry, keeps updating the direction and leaves other beams
+   alone. The latest request replaces its timer, rounded up to 16 ms hops.
+   A hold cannot create an ID or keep capture open. An unknown ID raises
+   `LookupError`. Reconnects and mute discard all holds.
 2. **Audio.** Every 16 ms block contains the original nine raw lanes and a
    separate post-filtered mono channel for each confirmed source. Raw data
    continues even when the list is empty. There is no automatic switch to a
    selected speaker. The consumer decides which channels to use.
+   `growth_deg` lists up to three directions where sound has recently grown.
+   Source objects include `held` and `snr_db`. The replay viewer shows the
+   same estimated SNR under each tracked source. It compares filtered output
+   with residual noise and leakage from competing beams, smoothed over about
+   300 ms at 500–4000 Hz and limited to ±40 dB. It can overestimate separation
+   for coherent interference. The evaluation uses isolated reference signals
+   to measure SNR independently.
 
 [client.py](client.py) is a standard-library reader. Run this example from this
 directory on the same machine as the service. Keep up with the stream and move
@@ -276,7 +298,7 @@ headers follow. Only an audio header has a binary payload.
 
 ```jsonl
 {"type":"source_added","sample":512,"id":1}
-{"type":"audio","sample":512,"samples":256,"raw_bytes":6912,"sources":[{"id":1,"azimuth_deg":315}]}
+{"type":"audio","sample":512,"samples":256,"raw_bytes":6912,"growth_deg":[310],"sources":[{"id":1,"azimuth_deg":315,"snr_db":12.4,"held":false}]}
 {"type":"source_removed","sample":32768,"id":1}
 ```
 

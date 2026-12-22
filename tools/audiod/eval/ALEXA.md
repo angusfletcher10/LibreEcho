@@ -1,5 +1,8 @@
 # Alexa detection and command isolation
 
+For the latest results, see the [stock comparison and Dot trial](PAIRED.md).
+This page describes the earlier, smaller benchmark.
+
 For the cleanest command audio on these recordings, start with the bearing
 from `waked` and call `subscribe_direction(path, azimuth, follow=True)`.
 Keep the ID if one is available. When two speakers cross, the moving beam

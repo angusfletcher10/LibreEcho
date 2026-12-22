@@ -1,5 +1,11 @@
 # Which audio system should the Echo Dot use?
 
+**Update after testing on the Dot** — [Implementation, stock comparison and device results](../../../tools/audiod/eval/PAIRED.md).
+The three additions left all 61 detections and 49 routed commands unchanged.
+The full listener overran its queue on the Dot. Discovery alone kept pace in
+short trials and routed 45 commands in replay. Keep stock enabled while
+testing the lighter listener. The rest of this document records the original decision.
+
 **Recommendation for the next prototype** — Build on the native `audiod` and `waked` pair. Keep its direction-following beam for conversation. Borrow Claude’s idea of ranking where sound just appeared and test whether it helps locate the speaker. Run the extra noise filter in parallel for measurement only until it passes a longer false-wake test.
 
 **Decision status** — Proposed for the second-generation Dot. No device change. All results below come from synthetic seven-microphone recordings replayed on a Mac. Neither implementation is ready for unattended use.

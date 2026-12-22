@@ -67,9 +67,30 @@ class Listener(unittest.TestCase):
 
     def test_transport_fails_closed(self):
         block = wakes.wire(self.raw, self.data[:1])
-        for bad in [block[:-1], block*2, block.replace(b'6912', b'6911')]:
+        for bad in [block[:-1], block*2, block.replace(b'6912', b'6911'),
+                    block.replace(b'"sources"', b'"growth_deg":[360],"sources"')]:
             with self.assertRaises(subprocess.CalledProcessError):
                 wakes.detect(self.cmd, 'tracks', bad)
+
+    def test_growth_only_breaks_a_tie_between_alexa_detections(self):
+        self.raw = np.zeros_like(self.raw)
+        self.data['tracks'][:, 0, 1:3] = [(10, 90), (17, 355)]
+
+        def ranked():
+            wire = wakes.wire(self.raw, self.data)
+            wire = wire.replace(b'"sources"', b'"growth_deg":[0,90],"sources"')
+            for angle in (90, 355):
+                key = f'"azimuth_deg":{angle}'.encode()
+                wire = wire.replace(key+b'}', key+b',"snr_db":7.3,"held":false}')
+            return wakes.detect(self.cmd, 'combined', wire)
+
+        self.assertFalse(ranked())
+        self.data['audio'][:, 0, 0] = self.pcm.reshape(-1, rooms.HOP)
+        event, = ranked()
+        self.assertEqual((event['source_id'], event['growth_rank']), (10, 2))
+        self.data['audio'][:, 1, 0] = self.pcm.reshape(-1, rooms.HOP)
+        event, = ranked()
+        self.assertEqual((event['source_id'], event['growth_rank']), (17, 1))
 
     def test_causal_scoring(self):
         tracks = np.zeros((5, 4, 2))

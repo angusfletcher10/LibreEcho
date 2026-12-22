@@ -16,7 +16,7 @@ import unittest
 import numpy as np
 
 from tools.audiod import client as source_client, scene
-from tools.audiod.eval import compare
+from tools.audiod.eval import compare, paired
 
 SOURCE = Path(__file__).resolve().parent / 'audiod'
 RATE = scene.RATE
@@ -36,6 +36,23 @@ def sdr(clean, actual):
 
 
 class Evaluation(unittest.TestCase):
+    def test_paired_comparison_requires_the_same_inputs_as_stock(self):
+        rows = paired.reference()
+        self.assertEqual(sum(int(r['stock_wake']) for r in rows.values()), 12)
+        with self.assertRaises(ValueError):
+            paired.index([rows['A00'], rows['A00']])
+        for bad in ({}, {**rows, 'A00': dict(rows['A00'], raw_sha256='bad')},
+                    {**rows, 'A00': dict(rows['A00'], wake_expected='0')}):
+            with self.assertRaises(ValueError):
+                paired.verify(rows, bad)
+
+    def test_source_snr_and_hold(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp)/'test-snr'
+            invoke('cc', '-O2', '-std=c11', '-Wall', '-Wextra', '-Werror',
+                   SOURCE/'eval/test_snr.c', SOURCE/'beam.c', '-lm', '-o', binary)
+            invoke(binary)
+
     def test_level_changes_are_not_noise_reduction(self):
         rng = np.random.default_rng(53)
         voice, noise = rng.standard_normal((2, 16000))
@@ -84,8 +101,11 @@ class Audiod(unittest.TestCase):
         cls.control.parent.mkdir(parents=True)
 
     def setUp(self):
-        self.work = self.base / self._testMethodName
-        self.work.mkdir(mode=0o700)
+        # Each replay includes the raw capture, WAVs and a self-contained
+        # viewer. Free them after each test, keeping only the shared scene.
+        workspace = tempfile.TemporaryDirectory(dir=self.base)
+        self.addCleanup(workspace.cleanup)
+        self.work = Path(workspace.name)
         self.out = self.work / 'session'
 
     def replay(self, *options, raw=None):
@@ -112,6 +132,7 @@ class Audiod(unittest.TestCase):
             error = np.abs((degrees-angles+180) % 360-180)
             self.assertLessEqual(np.min(np.percentile(error, 90, axis=0)), 10)
         for frame in tracks:
+            self.assertTrue(all(-40 <= t['snr_db'] <= 40 for t in frame['tracks']))
             gain = np.frombuffer(base64.b64decode(frame['gain']), 'u1').reshape(3, 5, 72)
             aim = frame['tracks'][slot]['deg']//5
             self.assertTrue(np.all(gain[slot, :, aim] == 64))  # unity gain
@@ -439,6 +460,27 @@ for i in range(0, len(data), step):
         self.assertGreater(e['source_id'], 0)
         self.assertLessEqual(compare.error(e['azimuth_deg'], 145), 20)
         self.assertGreaterEqual(e['confidence'], .55)
+        self.assertTrue(e['held'])
+
+    def test_hold_and_release(self):
+        for seconds in (-.1, 30.01, float('nan'), True):
+            with self.assertRaises(ValueError):
+                source_client.hold_source(self.work/'absent', 1, seconds)
+        self.device(paced=True)
+        pcm = scene.project([(scene.tone(2, 180, 2)*.05, 95)])
+        self.source.write_bytes(scene.pack(pcm))
+        with self.serving() as path, source_client.subscribe(path) as messages:
+            tracks = (s for m in messages for s in m.get('sources', []))
+            first = next(tracks)
+            sid = first['id']
+            self.assertFalse(first['held'])
+            with self.assertRaises(LookupError):
+                source_client.hold_source(path, sid+100)
+            source_client.hold_source(path, sid)
+            self.assertTrue(next(s for s in tracks if s['id'] == sid and s['held']))
+            source_client.hold_source(path, sid, 0)
+            self.assertTrue(next(s for s in tracks if s['id'] == sid and not s['held']))
+            list(tracks)
 
     def test_stream_on_demand(self):
         self.device()
@@ -455,6 +497,12 @@ for i in range(0, len(data), step):
         # The final hop needs lookahead and must not be flushed on capture loss.
         self.assertEqual(len(blocks), len(raw)//(HOP*27)-1)
         self.assertEqual(b''.join(b['raw'] for b in blocks), raw[:len(blocks)*HOP*27])
+        self.assertTrue(any(b['growth_deg'] for b in blocks))
+        for b in blocks:
+            self.assertLessEqual(len(b['growth_deg']), 3)
+            for s in b['sources']:
+                self.assertTrue(-40 <= s['snr_db'] <= 40)
+                self.assertFalse(s['held'])
         self.assertEqual(max(len(b['sources']) for b in blocks), 3)
         self.assertFalse(blocks[0]['sources'])
         outputs = [(self.out / f'source-{i}.wav').read_bytes()[44:] for i in (1, 2, 3)]

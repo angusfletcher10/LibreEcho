@@ -34,7 +34,13 @@ test:
 	cd ../.. && python3 -B -m unittest tools.test_audiod -v
 
 ORT_LIB ?= build/ort/lib/libonnxruntime.dylib
+evaluate: wake-replay
+	python3 -B -m eval.paired --runtime "$(abspath $(ORT_LIB))"
+
+scorecard:
+	python3 -B -m eval.paired --report eval/paired-results.csv
+
 test-waked: waked wake-replay
 	cd ../.. && ORT_LIB="$(abspath $(ORT_LIB))" python3 -B -m unittest tools.test_audiod.Audiod.check_alexa_live tools.audiod.eval.check_listener -v
 
-.PHONY: all test test-waked waked wake-replay
+.PHONY: all test test-waked waked wake-replay evaluate scorecard

@@ -38,9 +38,9 @@ static void metadata(FILE *f, const Session *s)
         const Frame *p = s->events+i;
         fprintf(f,"%s{\"lock\":%d,\"wake\":%d,\"tracks\":[",i ? ",":"",p->target,p->wake);
         for (int a = 0; a < TRACKS; a++) {
-            fprintf(f,"%s{\"id\":%d,\"deg\":%d,\"power\":%.4f,\"score\":%.4f}",
+            fprintf(f,"%s{\"id\":%d,\"deg\":%d,\"power\":%.4f,\"score\":%.4f,\"snr_db\":%.1f}",
                 a ? "," : "",p->id[a],p->bearing[a] < 0 ? -1 : p->bearing[a]*5,
-                p->strength[a],p->similarity[a]);
+                p->strength[a],p->similarity[a],p->snr_db[a]);
         }
         fputs("],\"votes\":\"",f);
         encode(f,p->votes,sizeof(p->votes));

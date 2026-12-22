@@ -14,6 +14,8 @@ typedef struct { float v[FEATURES]; } Feature;
 typedef struct {
     int id, missed, age;
     float angle, strength;
+    unsigned hold;
+    float output_power, noise_power;
 } Track;
 
 struct Beam {
@@ -46,6 +48,25 @@ int beam_geometry(const Beam *b, Mic *mics)
 {
     memcpy(mics, b->mic, b->count*sizeof(*mics));
     return b->count;
+}
+
+int beam_hold(Beam *b, int id, unsigned hops)
+{
+    for (int i = 0; i < TRACKS; i++) {
+        Track *t = &b->track[i];
+        if (t->id == id && t->age >= 3) {
+            t->hold = hops;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+int beam_held(const Beam *b, int id)
+{
+    for (int i = 0; i < TRACKS; i++)
+        if (b->track[i].id == id && b->track[i].hold) return 1;
+    return 0;
 }
 
 Beam *beam_init(const Mic *mics, int count)
@@ -151,7 +172,8 @@ static void associate(Beam *b)
         Track *t = &b->track[s];
         if (!t->id || used[s]) continue;
         t->strength *= .8f;
-        if (++t->missed > (t->id == b->locked ? 140 : 32)) {
+        if (t->missed < 141) ++t->missed;
+        if (!t->hold && t->missed > (t->id == b->locked ? 140 : 32)) {
             if (t->id == b->locked) b->locked = 0;
             *t = (Track){0};
         }
@@ -322,7 +344,7 @@ static void render(Beam *b, Frame *f, Audio *out)
     int16_t linear[TRACKS][HOP], baseline[TRACKS][HOP];
     for (int s = 0; s < TRACKS; s++) {
         C beam[N] = {0}, base[N] = {0}, filtered[N] = {0};
-        float mask[HOP] = {0};
+        float mask[HOP] = {0}, noise[HOP] = {0};
         int dir = f->bearing[s], other[2], count = 0;
         if (dir >= 0) {
             for (int j = 0; j < TRACKS; j++) {
@@ -341,13 +363,21 @@ static void render(Beam *b, Frame *f, Audio *out)
                     base[k] += conjf(a[m])*b->spectrum[m][k]/b->count;
                 }
                 mask[k] = 1;
+                int speech = k >= 16 && k <= 128;
+                float own = count || speech ? residual(b,k,a) : 0;
+                float rival = INFINITY;
                 if (count) {
-                    float own = residual(b,k,a);
-                    float rival = residual(b,k,b->steering[other[0]][k]);
+                    rival = residual(b,k,b->steering[other[0]][k]);
                     if (count == 2)
                         rival = fminf(rival,residual(b,k,b->steering[other[1]][k]));
                     mask[k] = .055f + .945f*rival/(own+rival);
                 }
+                /* Removing a coherent wave leaves M-1 noise dimensions.
+                 * Project independent mic noise through the actual weights.
+                 * A better fit to a rival counts as leakage in this bin. */
+                if (speech)
+                    noise[k] = rival < own ? power(beam[k]) :
+                        own * crealf(dot(w,w,b->count)) / (b->count-1);
                 for (int band = 0; band < BANDS; band++) {
                     if (k != bins[band]) continue;
                     for (int i = 0; i < SECTORS; i++) {
@@ -360,12 +390,27 @@ static void render(Beam *b, Frame *f, Audio *out)
         }
         if (b->length && dir >= 0 && b->track[s].missed <= 8)
             f->similarity[s] = match(b,s,f->id[s],beam);
+        float output = 0, background = 0;
         for (int k = 1; k < HOP; k++) {
             float g = .75f*mask[k] + .125f*(mask[k-1]+mask[k < HOP-1 ? k+1 : k]);
             float previous = b->mask[s][k];
             float smoothed = g + .15f*(previous-g);
             b->mask[s][k] = smoothed;
             filtered[k] = beam[k]*smoothed;
+            if (k >= 16 && k <= 128) {
+                output += power(filtered[k]);
+                background += noise[k]*smoothed*smoothed;
+            }
+        }
+        if (dir >= 0) {
+            /* Smooth powers for ~300 ms before subtracting noise. Track
+             * replacement resets both averages, including on slot reuse. */
+            Track *t = &b->track[s];
+            t->output_power += .052f*(output-t->output_power);
+            t->noise_power += .052f*(background-t->noise_power);
+            float signal = fmaxf(0, t->output_power-t->noise_power);
+            float ratio = signal/(t->noise_power+1e-6f);
+            f->snr_db[s] = 10*log10f(fminf(1e4f, fmaxf(1e-4f,ratio)));
         }
         synth(b,s,filtered,out->source[s]);
         synth(b,s+TRACKS,beam,linear[s]);
@@ -424,6 +469,8 @@ void beam_process(Beam *b, const uint8_t *samples, int n, const Wake *wake,
         f->id[s] = t->id;
         f->bearing[s] = t->age >= 3 ? wrap((int)lrintf(t->angle)) : -1;
         f->strength[s] = t->strength;
+        f->held[s] = t->hold != 0;
+        if (t->hold) --t->hold;
         if (t->id && t->id == b->locked) f->target = s;
     }
     render(b,f,out);

@@ -152,7 +152,7 @@ static int source_slot(const Listener *block, int id)
     return -1;
 }
 
-static int handshake(Peer *p, Ears *ears, const Listener *latest)
+static int handshake(Peer *p, Ears *ears, const Listener *latest, Beam *beam)
 {
     size_t left = sizeof(p->request)-1-p->received;
     ssize_t got = read(p->fd,p->request+p->received,left);
@@ -188,6 +188,18 @@ static int handshake(Peer *p, Ears *ears, const Listener *latest)
         if (!p->focus) return -1;
     } else if (take(&s,"get_history\",\"args\":{")) {
         return history(p,ears,s);
+    } else if (take(&s,"hold_source\",\"args\":{\"id\":")) {
+        uint64_t ms;
+        if (!number(&s,&value) || !value || value > INT32_MAX ||
+            !take(&s,",\"ms\":") || !number(&s,&ms) || ms > 30000 ||
+            strcmp(s,"}}\n") || source_slot(latest,(int)value) < 0) return -1;
+        /* One-shot control requests never start or keep capture alive. */
+        p->data = malloc(1);
+        if (!p->data || beam_hold(beam,(int)value,(unsigned)((ms+15)/16))) return -1;
+        p->mode = HISTORY;
+        p->data[0] = 1;
+        p->used = 1;
+        return 0;
     } else {
         return -1;
     }
@@ -249,20 +261,32 @@ static int changes(Peer *out, const Frame *frame)
     return 0;
 }
 
-static int legacy(Peer *out, const uint8_t *raw, const Frame *frame, const Audio *audio)
+static int legacy(Peer *out, const uint8_t *raw, const Frame *frame, const Audio *audio,
+                  const Listener *listener)
 {
     if (changes(out,frame)) return -1;
     char header[384];
     int n = snprintf(header,sizeof(header),
         "{\"type\":\"audio\",\"sample\":%" PRIu64 ",\"samples\":%d,"
-        "\"raw_bytes\":%d,\"sources\":[",out->sample,HOP,RAW_BYTES);
+        "\"raw_bytes\":%d,\"growth_deg\":[",out->sample,HOP,RAW_BYTES);
     if (n < 0 || (size_t)n >= sizeof(header)) return -1;
+    for (int k = 0; k < 3 && listener->growth[k]; k++) {
+        int len = snprintf(header+n,sizeof(header)-n,"%s%d", k ? "," : "",
+                           10*(listener->growth[k]-1));
+        if (len < 0 || (size_t)len >= sizeof(header)-n) return -1;
+        n += len;
+    }
+    const char middle[] = "],\"sources\":[";
+    if (sizeof(header)-n < sizeof(middle)) return -1;
+    memcpy(header+n,middle,sizeof(middle)-1);
+    n += sizeof(middle)-1;
     int count = 0;
     for (int s = 0; s < TRACKS; s++) {
         if (!out->ids[s]) continue;
         int len = snprintf(header+n,sizeof(header)-n,
-            "%s{\"id\":%d,\"azimuth_deg\":%d}",count++ ? "," : "",
-            out->ids[s],frame->bearing[s]*5);
+            "%s{\"id\":%d,\"azimuth_deg\":%d,\"snr_db\":%.1f,\"held\":%s}",
+            count++ ? "," : "",out->ids[s],frame->bearing[s]*5,
+            frame->snr_db[s],frame->held[s] ? "true" : "false");
         if (len < 0 || (size_t)len >= sizeof(header)-n) return -1;
         n += len;
     }
@@ -286,7 +310,7 @@ static int publish(Peer *p, const uint8_t *raw, const Frame *frame, const Audio 
     }
     switch (p->mode) {
     case LEGACY:
-        return legacy(p,raw,frame,audio);
+        return legacy(p,raw,frame,audio,listener);
     case RAW:
         return append(p,raw,RAW_BYTES);
     case LISTENER:
@@ -362,7 +386,7 @@ int stream_one(int listener, Beam *beam, const char *binary, volatile sig_atomic
         for (int i = 0; i < PEERS; i++) {
             Peer *p = &peers[i];
             short re = fds[i+2].revents;
-            if (p->fd >= 0 && (re & POLLIN) && handshake(p,ears,&latest)) disconnect_peer(p);
+            if (p->fd >= 0 && (re & POLLIN) && handshake(p,ears,&latest,beam)) disconnect_peer(p);
             if (p->fd >= 0 && (re & POLLOUT) && flush(p)) disconnect_peer(p);
             if (p->fd < 0) available = p;
         }

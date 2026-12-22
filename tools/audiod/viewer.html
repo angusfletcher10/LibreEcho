@@ -37,6 +37,7 @@ canvas{display:block;width:100%}.polar-panel{display:flex;flex-direction:column}
 .source:hover{background-color:#252f39}.source .dot{color:var(--track)}.source canvas{height:28px;flex:1;min-width:30px}
 .name{min-width:112px;font-size:13px;font-weight:550}.source .meta{font:11px var(--mono);color:var(--dim);min-width:60px;text-align:right}
 .source .deg{min-width:40px;text-align:right;color:var(--track);font:13px var(--mono)}
+.source .snr{display:block;font:10px var(--mono);color:var(--track);line-height:13px}
 .source b{position:absolute;pointer-events:none;bottom:0;left:0}.group{display:flex;align-items:center;gap:10px;color:#9ba7b3;font-size:11px;letter-spacing:1.5px;text-transform:uppercase;padding:6px 11px 2px}
 .group:after{height:1px;flex:1;content:"";background:var(--line)}
 #mic{font-size:12px;margin-left:auto;max-width:120px}
@@ -95,6 +96,7 @@ summary{cursor:pointer;color:#b0c0cc}details p{max-width:900px;margin:9px 0}#err
 </section>
 <div id="error" role="alert"></div>
 <details><summary>Reading the plots and exporting a wake word</summary>
+<p>Each tracked source shows estimated speech-band SNR under its name. Higher values suggest less competing sound. Reflections or another voice at the same angle can fool the estimate. The meter on the right shows playback level in dB relative to full scale.</p>
 <p>The solid contour is the modelled gain of the linear beam, before the signal-dependent post-filter. Compare Beam only against Wake target to hear that filter. Each source track includes the filter. The dashed contour shows a simple delay-and-sum beam at the same angle. Both use the configured array geometry. The blue spokes and timeline show relative directional evidence from the recording. Angles run clockwise from array front.</p>
 <p>Switch streams during playback to hear the same moment. Sources follow directions. People can share a direction and slots can be reused after a track expires. Click a source to inspect its beam. The target, beam-only and delay-and-sum streams are silent before lock and after expiry. The raw and mix views retain the current beam for comparison.</p>
 <p>To enrol a word, choose a raw microphone or source, drag over one clean utterance (0.2–2 seconds), then save the selection as a WAV. Use it as the keyword for a different recording. This file contains all selected microphones and processed audio. Keep it private.</p>
@@ -144,6 +146,11 @@ for (const i of [0,1,6,2,3,4,5,7]) {
     row.className='source'; row.style.setProperty('--track',colors[i]);
     row.innerHTML='<i class="dot"></i><span class="name"></span><canvas></canvas><span class="deg"></span><span class="meta"></span>';
     row.querySelector('.name').textContent=labels[i];
+    if(i>=3 && i<6){
+        const snr=document.createElement('span');
+        snr.className='snr';
+        row.querySelector('.name').append(snr);
+    }
     row.onclick=()=>choose(i);
     tracks[i]=row; waves[i]=row.querySelector('canvas'); angle[i]=row.querySelector('.deg'); meter[i]=row.querySelector('.meta');
     $('tracks').append(row);
@@ -311,6 +318,10 @@ function paint(){
         const db=10*Math.log10(energy/(hi-lo));
         const slot=j===1||j===2||j===6 ? f.lock : j>=3&&j<6 ? j-3 : -1;
         meter[j].textContent=db < -90?'– dB':db.toFixed(0)+' dB';
+        if(j>=3 && j<6){
+            const source=f.tracks[slot];
+            row.querySelector('.snr').textContent=source.deg<0?'': 'SNR ≈ '+Math.round(source.snr_db)+' dB';
+        }
         angle[j].textContent=slot<0||f.tracks[slot].deg<0?'':f.tracks[slot].deg+'°';
         row.setAttribute('aria-pressed',String(selected===j));
     });

@@ -73,6 +73,20 @@ def subscribe_source(path, id, timeout=3):
     return _subscribe(path, 'subscribe_source', args, 2, timeout)
 
 
+def hold_source(path, id, duration=5, timeout=3):
+    """Retain an active ID for up to 30 seconds. Zero releases it immediately.
+
+    The latest request sets the duration. A lease never starts capture.
+    """
+    if type(duration) not in (float, int) or not 0 <= duration <= 30:
+        raise ValueError('duration must be in [0, 30] seconds')
+    args = {'id': _integer('id', id, 1, 2**31-1),
+            'ms': max(1, round(duration*1000)) if duration else 0}
+    with _request(path, 'hold_source', args, timeout) as stream:
+        if stream.read(1) != b'\x01':
+            raise LookupError('source is no longer active')
+
+
 def subscribe_direction(path, azimuth, follow=False, timeout=3):
     """Read PCM16LE at a fixed bearing, or follow a track near that bearing."""
     args = {'azimuth': _integer('azimuth', azimuth, 0, 359)}

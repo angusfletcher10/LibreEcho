@@ -23,6 +23,7 @@ typedef struct {
     int id, speech_run, hang;
     uint64_t noise;
     Hit last[3];
+    Hit candidate;
 } Stream;
 
 struct Detector {
@@ -30,11 +31,18 @@ struct Detector {
     Mode mode;
     Stream center, tracks[SOURCES], discovery;
     HistoryRequest request;
+    HoldRequest hold;
     void *ctx;
     int16_t history[REPLAY+BLOCK];
     uint64_t decide, lockout;
     Hit beam, global, discovered;
+    uint8_t growth[3];
 };
+
+void detector_set_hold(Detector *d, HoldRequest hold)
+{
+    d->hold = hold;
+}
 
 int parse_mode(const char *name, Mode *mode)
 {
@@ -157,13 +165,39 @@ static void emit(Detector *d, const Listener *p, uint64_t now, char event[256])
             path = "scan";
         }
     }
+    /* Break a close call only with another independently confirmed Alexa.
+     * Growth alone can never wake, assign an unheard track or defeat a
+     * substantially stronger detection. Preserve discovery when it agrees. */
+    int rank = -1;
+    if ((d->mode == COMBINED || d->mode == SPATIAL) && hit.angle >= 0) {
+        float minimum = hit.score-.10f;
+        for (int j = 0; j < 3 && d->growth[j]; j++) {
+            int direction = 10*(d->growth[j]-1);
+            if (fabsf(remainderf(hit.angle-direction,360)) <= 20) { rank = j; break; }
+            if (d->mode != COMBINED) continue;
+            Hit alternate = {0};
+            for (int k = 0; k < SOURCES; k++) {
+                Hit h = d->tracks[k].candidate;
+                if (h.id && contains(p,h.id) && h.score >= minimum && h.score > alternate.score &&
+                    fabsf(remainderf(h.angle-direction,360)) <= 20) alternate = h;
+            }
+            if (alternate.id) {
+                hit = alternate;
+                path = "source";
+                rank = j;
+                break;
+            }
+        }
+    }
+    for (int k = 0; k < SOURCES; k++) d->tracks[k].candidate = (Hit){0};
+    int held = hit.id && d->hold && d->hold(d->ctx,hit.id,5000) == 0;
     char id[16] = "null", angle[16] = "null";
     if (hit.id) snprintf(id, sizeof(id), "%d", hit.id);
     if (hit.angle >= 0) snprintf(angle, sizeof(angle), "%d", hit.angle);
     snprintf(event, 256, "{\"type\":\"wake\",\"sample\":%" PRIu64
         ",\"emitted_sample\":%" PRIu64 ",\"path\":\"%s\",\"source_id\":%s,"
-        "\"azimuth_deg\":%s,\"confidence\":%.6f}\n",
-        hit.sample, now, path, id, angle, hit.score);
+        "\"azimuth_deg\":%s,\"confidence\":%.6f,\"growth_rank\":%d,\"held\":%s}\n",
+        hit.sample, now, path, id, angle, hit.score,rank+1,held ? "true" : "false");
     d->lockout = hit.sample+COOLDOWN;
     d->decide = 0;
     d->beam = d->global = d->discovered = (Hit){0};
@@ -192,11 +226,14 @@ void detector_feed(Detector *d, const Listener *p, char event[256])
             *s = (Stream){.id = p->id[i]};
             model_reset(d->model, &s->history);
             if (d->mode != TRACKS_ONLY)
-                replay(d, s, p->angle[i], p->sample, &d->beam);
+                replay(d, s, p->angle[i], p->sample, &s->candidate);
         }
-        feed(d, s, p->sample, p->angle[i], p->pcm[i], now, &d->beam);
+        feed(d, s, p->sample, p->angle[i], p->pcm[i], now, &s->candidate);
+        if (s->candidate.score > d->beam.score) d->beam = s->candidate;
     }
-    if (!d->decide && (d->beam.score || d->global.score || d->discovered.score))
+    if (!d->decide && (d->beam.score || d->global.score || d->discovered.score)) {
+        memcpy(d->growth,p->growth,sizeof(d->growth));
         d->decide = now+MERGE;
+    }
     if (d->decide && now >= d->decide) emit(d, p, now, event);
 }

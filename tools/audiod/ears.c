@@ -69,7 +69,10 @@ void ears_push(Ears *e, const uint8_t *raw, const Frame *frame, const Audio *aud
         memcpy(e->raw[e->end++%RING], raw+i*STRIDE, STRIDE);
         p->center[i] = clip(decode(raw+i*STRIDE, center.lane)*center.gain);
     }
-    if (e->discovery) p->bearing = spatial_process(e->discovery, raw, p->discovery, NULL, NULL);
+    if (e->discovery) {
+        p->bearing = spatial_process(e->discovery, raw, p->discovery, NULL, NULL);
+        spatial_growth(e->discovery, p->growth);
+    }
     for (int s = 0; frame && s < TRACKS; s++) {
         if (frame->bearing[s] < 0) continue;
         int i = p->count++;

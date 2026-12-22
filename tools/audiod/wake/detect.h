@@ -9,6 +9,8 @@ typedef int (*HistoryRequest)(void *ctx, uint64_t end, int samples, int angle, i
 
 typedef enum { FULL, TRACKS_ONLY, REPLAY_ONLY, CENTER_ONLY, SPATIAL, COMBINED } Mode;
 typedef struct Detector Detector;
+typedef int (*HoldRequest)(void *ctx, int id, unsigned ms);
+void detector_set_hold(Detector *d, HoldRequest hold);
 int parse_mode(const char *name, Mode *mode);
 Detector *detector_new(Model *model, Mode mode, HistoryRequest request, void *ctx);
 void detector_free(Detector *d);

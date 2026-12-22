@@ -25,6 +25,7 @@ struct Spatial {
     Band band[HIGH+1];
     C roots[HOP];
     float win[N], fast[LOOKS], slow[LOOKS];
+    float recent[LOOKS], background[LOOKS], past[DELAY][LOOKS];
     Channel mix, ref;
     Mic mics[MICS];
     int count;
@@ -189,6 +190,34 @@ static void synthesis(Spatial *s, Channel *c, int a, int16_t *output)
     }
 }
 
+/* The votes measure coherent energy after whitening. Compare the last
+ * ~350 ms to a moving background delayed by 960 ms. Keep separated local
+ * maxima only. A steady, previously loud direction need not win. */
+void spatial_growth(const Spatial *s, uint8_t ranked[3])
+{
+    float excess[LOOKS];
+    for (int i = 0; i < LOOKS; i++)
+        excess[i] = (s->recent[i]-s->background[i])/sqrtf(1+s->background[i]);
+    memset(ranked, 0, 3);
+    float floor = .5f;
+    for (int k = 0; k < 3; k++) {
+        int best = -1;
+        for (int i = 0; i < LOOKS; i++) {
+            if (excess[i] < floor || excess[i] < excess[(i+1)%LOOKS] ||
+                excess[i] < excess[(i+LOOKS-1)%LOOKS]) continue;
+            int near = 0;
+            for (int j = 0; j < k; j++) {
+                int d = abs(i+1-ranked[j]);
+                if (d < 4 || d > LOOKS-4) near = 1;
+            }
+            if (!near && (best < 0 || excess[i] > excess[best])) best = i;
+        }
+        if (best < 0) break;
+        ranked[k] = best+1;
+        if (!k) floor = fmaxf(floor, excess[best]*.20f);
+    }
+}
+
 int spatial_process(Spatial *s, const uint8_t *raw, int16_t *output,
                     const int16_t *shadow, int16_t *projected)
 {
@@ -222,6 +251,12 @@ int spatial_process(Spatial *s, const uint8_t *raw, int16_t *output,
     for (int a = 0; a < LOOKS; a++) {
         s->fast[a] = .91f*s->fast[a]+votes[a];
         s->slow[a] = .975f*s->slow[a]+votes[a];
+        if (s->locked < 0) {
+            float *old = &s->past[s->tick%DELAY][a];
+            s->recent[a] += .045f*(votes[a]-s->recent[a]);
+            s->background[a] += .02f*(*old-s->background[a]);
+            *old = votes[a];
+        }
     }
     for (int a = 0; a < LOOKS; a++) {
         if (s->slow[a] > s->slow[bearing]) bearing = a;
