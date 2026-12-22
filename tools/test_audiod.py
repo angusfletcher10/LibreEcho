@@ -582,6 +582,73 @@ for i in range(0, len(data), step):
     def check_hybrid_live(self):
         self.check_alexa_stream(True)
 
+    def check_stock_live(self):
+        """Exercise the actual two-socket agent protocol and both sides of a mute."""
+        import os
+        from tools.audiod.eval import rooms
+        self.device(paced=True)
+        self.latch.write_text('1\n')
+        endpoint = self.work/'wakeword.sock'
+        invoke('make', '-C', SOURCE, 'waked', f'DIR={self.work}',
+               f'CFLAGS=-O2 -DPATH_ROOT=\\"{self.base}\\"')
+        signal = np.zeros(5*RATE)
+        word = rooms.read(SOURCE/'build/alexa-voices/Samantha-wake.wav')/32768
+        signal[2*RATE:2*RATE+len(word)] = word
+        self.source.write_bytes(scene.pack(scene.project([(signal, 145)])))
+
+        def call(cmd):
+            with source_client._request(endpoint, cmd, {}, 2) as f:
+                return json.loads(f.readline())
+
+        with self.serving() as path, subprocess.Popen([
+            self.work/'waked', '--runtime', os.environ['ORT_LIB'], '--models', SOURCE/'build/oww',
+            '--mode', 'hybrid', '--socket', path, '--libreecho', endpoint
+        ], stdout=subprocess.PIPE) as proc, ExitStack() as stack:
+            try:
+                for _ in range(300):
+                    if endpoint.is_socket() or proc.poll() is not None:
+                        break
+                    time.sleep(.01)
+                self.assertFalse(call('status')['data']['capture_active'])
+                self.assertFalse(call('listen')['ok'])
+                self.assertFalse(self.log.exists())
+                events = stack.enter_context(source_client._request(endpoint, 'subscribe', {}, 4))
+                self.assertTrue(json.loads(events.readline())['data']['subscribed'])
+                self.latch.write_text('0\n')
+                with source_client._request(endpoint, 'stream_audio', {}, 3) as audio:
+                    self.assertTrue(json.loads(audio.readline())['data']['sample_indexed'])
+                    self.assertEqual(len(audio.read(536)), 536)
+                    self.latch.write_text('1\n')
+                    audio.read()  # End the PCM stream and discard all detector history.
+                self.assertFalse(call('status')['data']['capture_active'])
+                audio = stack.enter_context(source_client._request(endpoint, 'stream_audio', {}, 3))
+                self.assertTrue(json.loads(audio.readline())['ok'])
+                self.latch.write_text('0\n')
+                clocks = []
+                for block in source_client._blocks(audio, 24+2*HOP):
+                    magic, version, flags, start, count, pad = struct.unpack_from('<IHHQII', block)
+                    self.assertEqual((magic, version, flags, count, pad), (0x3153564c, 1, 0, HOP, 0))
+                    clocks.append(start)
+                    if start >= 4*RATE:
+                        break
+                self.assertEqual(clocks, list(range(0, 4*RATE+1, HOP)))
+                event = json.loads(events.readline())
+                self.assertEqual(event['event'], 'wake_detected')
+                self.assertIn(event['data']['detection_sample'], clocks)
+                state = call('status')['data']
+                self.assertTrue(state['inference_active'])
+                self.assertEqual((state['event_clients'], state['audio_clients']), (1, 1))
+                self.assertEqual(state['detected_count'], 1)
+                self.assertTrue(call('listen')['data']['listening'])
+                self.assertEqual(json.loads(events.readline())['data']['model'], 'button')
+                self.assertEqual(proc.wait(timeout=5), 0)
+                self.assertEqual(event['data']['detection_sample'], json.loads(proc.stdout.readline())['sample'])
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=2)
+        self.assertFalse(endpoint.exists())
+
     def check_alexa_stream(self, hybrid):
         # Invoked by make test-waked with the pinned local assets.
         from tools.audiod.eval import rooms

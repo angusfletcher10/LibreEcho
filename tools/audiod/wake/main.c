@@ -1,5 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "detect.h"
+#include "stock.h"
+#include "../capture.h"
 #include "../ring.h"
 #include <fcntl.h>
 #include <inttypes.h>
@@ -11,7 +13,16 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/time.h>
+#include <sys/stat.h>
 #include <unistd.h>
+
+static volatile sig_atomic_t done;
+
+static void stop(int sig)
+{
+    (void)sig;
+    done=1;
+}
 
 static FILE *request(const char *path, const char *cmd, int finite)
 {
@@ -76,6 +87,7 @@ static int read_packet(FILE *in, Listener *p, uint64_t expected)
 enum { CAPACITY = 64 };
 typedef struct {
     Detector *detector;
+    Stock *stock;
     Listener queue[CAPACITY];
     int64_t arrival[CAPACITY];
     unsigned peak, maximum_ms;
@@ -124,6 +136,10 @@ static void *consume(void *opaque)
             live->over_period += ms > 80;
             ++live->processed;
         }
+        if (live->stock && !live->closed) {
+            Detection hit=detector_last(live->detector);
+            stock_processed(live->stock,*event ? &hit : NULL);
+        }
         if (*event && !live->closed) {
             publish(live,angle >= 0 ? angle : NO_BEARING);
             fputs(event, stdout);
@@ -134,10 +150,11 @@ static void *consume(void *opaque)
     return NULL;
 }
 
-static int listen_live(Detector *d, FILE *in, int stats, const char *path)
+static int listen_live(Detector *d, FILE *in, int stats, const char *path, Stock *stock)
 {
-    static Live live = {.lock=PTHREAD_MUTEX_INITIALIZER, .ready=PTHREAD_COND_INITIALIZER};
+    Live live = {.lock=PTHREAD_MUTEX_INITIALIZER, .ready=PTHREAD_COND_INITIALIZER};
     live.detector = d;
+    live.stock = stock;
     live.stats = stats;
     live.ring = -1;
     if (path) {
@@ -161,6 +178,7 @@ static int listen_live(Detector *d, FILE *in, int stats, const char *path)
     for (uint64_t sample = 0;; sample = p.sample+LISTENER_HOP) {
         rc = read_packet(in, &p, sample);
         pthread_mutex_lock(&live.lock);
+        if (done) rc=0;
         if (live.count == CAPACITY) {
             fputs("waked: inference queue overrun\n", stderr);
             rc = -1;
@@ -169,7 +187,9 @@ static int listen_live(Detector *d, FILE *in, int stats, const char *path)
             live.closed = 1;
             live.latest.count = RING_END;
             publish(&live,NO_WAKE);
+            if (stock) stock_disconnect(stock);
         } else {
+            if (stock) stock_service(stock,&p);
             if (live.ring >= 0) {
                 int change = live.latest.count != p.count;
                 live.latest.count = p.count;
@@ -191,6 +211,8 @@ static int listen_live(Detector *d, FILE *in, int stats, const char *path)
         if (rc <= 0) break;
     }
     pthread_join(worker, NULL);
+    pthread_cond_destroy(&live.ready);
+    pthread_mutex_destroy(&live.lock);
     if (live.ring >= 0) close(live.ring);
     if (stats) {
         Work w = detector_work(d);
@@ -206,13 +228,14 @@ static int listen_live(Detector *d, FILE *in, int stats, const char *path)
 int main(int argc, char **argv)
 {
     char *library = NULL, *directory = NULL, *path = NULL;
-    const char *ring = NULL;
+    const char *ring = NULL, *endpoint = NULL;
     Mode mode = COMBINED;
     int stats = 0;
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "--stats")) { stats = 1; continue; }
         if (i+1 == argc) goto usage;
         if (!strcmp(argv[i], "--socket")) path = argv[i+1];
+        else if (!strcmp(argv[i], "--libreecho")) endpoint = argv[i+1];
         else if (!strcmp(argv[i], "--ring")) {
             ring = argv[i+1];
             if (!*ring || strlen(ring) >= sizeof(((struct sockaddr_un *)0)->sun_path)) goto usage;
@@ -225,25 +248,44 @@ int main(int argc, char **argv)
         else goto usage;
         ++i;
     }
-    if (!library || !directory || !path) goto usage;
+    if (!library || !directory || !path || (endpoint && mode!=HYBRID)) goto usage;
     signal(SIGPIPE, SIG_IGN);
+    if (endpoint) {
+        umask(077);
+        signal(SIGINT,stop);
+        signal(SIGTERM,stop);
+    }
     Model *model = model_open(library, directory);
     if (!model) return 1;
-    Detector *d = detector_new(model, mode, history, path);
-    if (!d) { model_close(model); return 1; }
-    detector_set_hold(d,hold);
-    FILE *in = request(path, "{\"v\":1,\"id\":1,\"cmd\":\"subscribe_listener\",\"args\":{}}\n", 0);
+    Stock *stock = endpoint ? stock_open(endpoint) : NULL;
+    if (endpoint && !stock) { perror("wakeword socket"); model_close(model); return 1; }
     int rc = -1;
-    if (in) {
-        rc = listen_live(d, in, stats, ring);
+    do {
+        /* Stay available for health checks during mute. Start with fresh
+         * temporal state and a new audio session on unmute. */
+        while (stock && !done && !capture_permitted()) {
+            for (int i=0; i<5 && !done; i++) {
+                stock_service(stock,NULL);
+                nanosleep(&(struct timespec){.tv_nsec=50000000},NULL);
+            }
+        }
+        if (done) { rc=0; break; }
+        Detector *d = detector_new(model, mode, history, path);
+        if (!d) { rc=-1; break; }
+        detector_set_hold(d,hold);
+        FILE *in = request(path, "{\"v\":1,\"id\":1,\"cmd\":\"subscribe_listener\",\"args\":{}}\n", 0);
+        if (!in) { detector_free(d); rc=-1; break; }
+        rc = listen_live(d, in, stats, ring, stock);
         fclose(in);
-    }
+        detector_free(d);
+    } while (stock && !done && !capture_permitted());
     if (rc) fputs("waked: stream failure\n", stderr);
-    detector_free(d);
+    stock_close(stock);
     model_close(model);
     return rc ? 1 : 0;
 usage:
     fputs("usage: waked --runtime LIB --models DIR --socket PATH "
-          "[--mode combined|full|tracks|replay|center|spatial|hybrid] [--ring PATH] [--stats]\n", stderr);
+          "[--mode combined|full|tracks|replay|center|spatial|hybrid] [--ring PATH] "
+          "[--libreecho PATH (hybrid only)] [--stats]\n", stderr);
     return 2;
 }

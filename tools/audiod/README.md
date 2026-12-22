@@ -15,9 +15,10 @@ the three listener modes with the local evaluation cache. The new
 needed. The default remains `combined` for comparison.
 
 This is an experimental tool. LibreEcho already has a playback service named
-`libreecho-audiod`. Keep it running. This binary has its own path and private
-socket and does not replace any installed service. Production daemon changes
-belong in LibreEcho-UI.
+`libreecho-audiod`. Keep it running. By default these binaries use private
+sockets. The [optional local service](#run-as-the-dot-listener) takes over
+wake detection while keeping the installed binaries intact. Production
+daemon changes belong in LibreEcho-UI.
 
 ## Listen to a simulated room
 
@@ -83,6 +84,7 @@ flowchart LR
   W -->|Request by bearing and end sample| R
   R -->|Mono history rendered by audiod| W
   W -->|Wake event| G["Future agentd consumer"]
+  W -->|Optional wakeword.sock events and indexed mono audio| V["LibreEcho agentd"]
   W -->|Track bearings and wake bearing| L["ringd"]
   L -->|Transient levels| LED["LibreEcho ledd"]
   G -->|Subscribe by ID or direction| A
@@ -203,6 +205,59 @@ Check speech from the front and both sides before trusting the microphone
 lane map. If motion is mirrored, try `--reverse`. Use `--offset 30` when
 the front reference reads 30° in the microphone coordinates. These flags
 affect the display only.
+
+## Run as the Dot listener
+
+The [foreground service](service/run) targets a second-generation Echo Dot
+with LibreEcho's local service supervisor. It checks the target, files and
+Alexa models before stopping stock `libreecho-waked`. Stock `micd` stays
+idle. Our `audiod` becomes the sole owner of tinycap. All three prototype
+processes run on the Dot. The service discards wake JSON on stdout and
+does not record PCM to disk.
+
+In hybrid mode, `--libreecho /run/libreecho/wakeword.sock` provides v1
+`status`, `listen`, `subscribe` and `stream_audio`. The existing agent
+reconnects to the event and audio sockets automatically. The stream is
+indexed 16 kHz mono PCM16 with a 24-byte LVS1 header. The agent buffers
+center-mic audio up to the decision. On a wake with a known source, the
+next five seconds use that source while it exists. If the ID disappears
+or is unknown, audio falls back to the center mic. Mute closes the stream
+and discards queued audio. Unmute creates a new detector and sample clock.
+
+The hybrid listener uses its own fixed Alexa threshold. It does not provide
+stock playback echo cancellation, nearest-device arbitration, clap or smoke
+alarm detection, or stock model and sensitivity controls. Playback can
+trigger false wakes. The agent's own enablement, provider and credentials
+are independent of the listener.
+
+### Installation layout and rollback
+
+Use a private `/data/libreecho/local/services/hybrid-alexa` directory with
+the executable `run`, ARM `audiod`, `ringd`, `waked`, and `runtime/` holding
+the matching musl loader and ONNX Runtime libraries. `models.sha256` lists
+the three pinned model filenames relative to the installed model directory.
+`files.sha256` covers the launcher, all three binaries, the model manifest
+and every runtime library relative to the service directory. A mismatch
+leaves the original listener running. The local supervisor starts enabled
+services after LibreEcho's startup checks. Its global `enabled` marker
+applies to every local service.
+
+To switch back to stock, run the following on the Dot. The supervisor
+observes `down` within five seconds. The launcher stops its children and
+restarts the installed wake service. The stock watchdog remains enabled.
+
+```sh
+touch /data/libreecho/local/services/hybrid-alexa/down
+sleep 10
+/usr/local/sbin/libreecho-local status
+/etc/init.d/libreecho-waked.init status
+```
+
+Remove only that service's `down` marker to resume hybrid operation.
+The local log is `/var/log/libreecho/local/hybrid-alexa.log`. The wake
+status reply includes `listener`, `processed_frames`, `capture_active`,
+`inference_active`, `event_clients`, `audio_clients` and `detected_count`.
+In normal operation, processed frames advance about 62.5 times per second.
 
 ## Record and replay signal path
 

@@ -1,0 +1,72 @@
+#!/bin/sh
+# Foreground service for LibreEcho's local supervisor on a Gen 2 Dot.
+# The installed micd stays available for status and stock recovery.
+set -eu
+umask 077
+base=$PWD
+stock=/etc/init.d/libreecho-waked.init
+socket=/run/libreecho/wakeword.sock
+models=/run/libreecho/features/wakeword/root/usr/local/share/libreecho/openwakeword
+pcm=/proc/asound/card0/pcm24c/sub0/status
+grep -qx 'target_id=biscuit' /etc/libreecho/target
+test -x /sbin/tinycap
+test -S /run/libreecho/audio.sock
+test -S /run/libreecho/led.sock
+test -S /run/libreecho/mic.sock
+test -S "$socket"
+test -r "$pcm"
+for name in audiod ringd waked runtime/ld-musl-armhf.so.1; do test -x "$name"; done
+sha256sum -c files.sha256 >/dev/null
+(cd "$models" && sha256sum -c "$base/models.sha256" >/dev/null)
+timeout 5 "$stock" status >/dev/null
+
+work=$(mktemp -d /run/libreecho/hybrid.XXXXXX)
+restore=0
+ears=
+ring=
+wake=
+cleanup() {
+    trap - EXIT
+    trap - INT TERM HUP
+    for pid in $wake $ears $ring; do kill "$pid" 2>/dev/null || true; done
+    for pid in $wake $ears $ring; do wait "$pid" 2>/dev/null || true; done
+    rmdir "$work" 2>/dev/null || true
+    # Leave wakeword.sock alone if another instance has already taken over.
+    if test "$restore" = 1 && ! test -S "$socket"; then
+        echo "Returning the microphone to LibreEcho"
+        timeout 10 "$stock" start || echo "Stock wake service needs recovery"
+    fi
+}
+trap cleanup EXIT
+trap 'exit 0' INT TERM HUP
+./audiod serve --socket "$work/ears.sock" &
+ears=$!
+./ringd --socket "$work/ring.sock" &
+ring=$!
+for i in $(seq 1 20); do
+    if test -S "$work/ears.sock" && test -S "$work/ring.sock"; then break; fi
+    sleep .05
+done
+test -S "$work/ears.sock"
+test -S "$work/ring.sock"
+
+restore=1
+timeout 10 "$stock" stop
+for i in $(seq 1 20); do
+    if grep -q '^closed' "$pcm"; then break; fi
+    sleep .05
+done
+grep -q '^closed' "$pcm"
+test ! -e "$socket"
+runtime/ld-musl-armhf.so.1 --library-path "$base/runtime" "$base/waked" \
+    --models "$models" --runtime "$base/runtime/libonnxruntime.so.1" \
+    --mode hybrid --socket "$work/ears.sock" --ring "$work/ring.sock" \
+    --libreecho "$socket" >/dev/null &
+wake=$!
+while kill -0 "$wake" && kill -0 "$ears" && kill -0 "$ring"; do
+    # An external restart of stock takes precedence.
+    if test -s /var/run/libreecho-waked.pid; then exit 1; fi
+    sleep 1 &
+    wait "$!"
+done
+exit 1

@@ -10,6 +10,8 @@ typedef int (*HistoryRequest)(void *ctx, uint64_t end, int samples, int angle, i
 typedef enum { FULL, TRACKS_ONLY, REPLAY_ONLY, CENTER_ONLY, SPATIAL, COMBINED, HYBRID } Mode;
 typedef struct { uint64_t discovery, extra, starts, guarded; } Work;
 typedef struct Detector Detector;
+typedef struct { uint64_t sample; int source_id, angle; float confidence; } Detection;
+Detection detector_last(const Detector *d);
 typedef int (*HoldRequest)(void *ctx, int id, unsigned ms);
 void detector_set_hold(Detector *d, HoldRequest hold);
 int parse_mode(const char *name, Mode *mode);

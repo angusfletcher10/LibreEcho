@@ -41,7 +41,13 @@ struct Detector {
     Hybrid *hybrid;
     int pending;
     Work work;
+    Detection last;
 };
+
+Detection detector_last(const Detector *d)
+{
+    return d->last;
+}
 
 Work detector_work(const Detector *d)
 {
@@ -227,6 +233,7 @@ static int emit(Detector *d, const Listener *p, uint64_t now, char event[256])
         ",\"emitted_sample\":%" PRIu64 ",\"path\":\"%s\",\"source_id\":%s,"
         "\"azimuth_deg\":%s,\"confidence\":%.6f,\"growth_rank\":%d,\"held\":%s}\n",
         hit.sample, now, path, id, angle, hit.score,rank+1,held ? "true" : "false");
+    d->last = (Detection){hit.sample,hit.id,hit.angle,hit.score};
     d->lockout = hit.sample+COOLDOWN;
     d->decide = 0;
     d->beam = d->global = d->discovered = (Hit){0};
