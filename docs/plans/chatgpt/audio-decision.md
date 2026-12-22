@@ -1,6 +1,10 @@
 # Which audio system should the Echo Dot use?
 
-**Update after testing on the Dot** — [Implementation, stock comparison and device results](../../../tools/audiod/eval/PAIRED.md).
+The microphone prototype called `audiod` in this comparison now lives in
+LibreEcho-UI as part of [`micd`](../../architecture/micd.md).
+`libreecho-audiod` remains the playback service.
+
+**Update after testing on the Dot** — [Implementation, stock comparison and device results](https://github.com/angusfletcher10/LibreEcho-UI/blob/main/tools/micd/eval/PAIRED.md).
 The hybrid listener keeps discovery active and runs one more Alexa detector
 when sources compete. In the paired replay it routed 52 commands, compared
 with 49 for full and 45 for discovery alone. Stock heard 12 of 128 wakes.
@@ -103,7 +107,7 @@ Everything through `agentd` runs locally. Only the selected conversation needs t
 
 ## Evidence and limits
 
-[Paired results for 232 recordings](audio-replay.csv) · [Codex capture API](../../../tools/audiod/README.md) · [Earlier Alexa evaluation](../../../tools/audiod/eval/ALEXA.md)
+[Paired results for 232 recordings](https://github.com/angusfletcher10/LibreEcho-UI/blob/main/tools/micd/eval/audio-replay.csv) · [Codex capture API](https://github.com/angusfletcher10/LibreEcho-UI/blob/main/tools/micd/README.md) · [Earlier Alexa evaluation](https://github.com/angusfletcher10/LibreEcho-UI/blob/main/tools/micd/eval/ALEXA.md)
 
 - Codex source was `8c6643314968bc8424fb6aff83d7a29a09a87c0e`. The filtered version adds a second discovery stream that attenuates frequency bins inconsistent with the selected direction. It remains a host experiment outside that commit. All 184 previous filtered event lists matched exactly on replay.
 - Claude source was `f631b10669c6f6ff106218d2c35dbf1ca09a8a83` plus local changes in `arrayd/waked.py` and `arrayd/src/ar_array.c`. Their SHA-256 prefixes were `ae7b94363e7e` and `1b98ce2982bc`. The changes select the top recent direction and move an adopted track onto it. The comparison used the actual listener and default source filters.
