@@ -1,0 +1,2 @@
+# Unified diff context prefixes a space to the original indentation.
+dot-speaker-start.patch whitespace=-space-before-tab
