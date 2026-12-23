@@ -27,17 +27,12 @@ developer instructions and the repository/workspace safety boundaries below.
    irreversible operation, or unresolved decision; first complete independent
    authorized work that does not depend on that decision.
 
-4. Reviews, diagnoses, explanations, and plans do not authorize project-file
-   edits unless the user explicitly asks for edits. Publication, push, pull
-   request creation, merge, release/tagging, deployment, flashing, rebooting,
-   and other hardware-changing actions remain separate explicit gates.
-
-5. Every command must have a bounded timeout. Bounded background work,
+4. Every command must have a bounded timeout. Bounded background work,
    watchers, or servers are permitted only when needed for the authorized
    outcome; define their scope and timeout, capture their result, and stop and
    clean them up on completion or timeout. Do not retry indefinitely.
 
-6. Run focused, meaningful checks that establish every acceptance criterion and
+5. Run focused, meaningful checks that establish every acceptance criterion and
    all applicable repository-required checks. Do not impose a one-test limit or
    a blanket aggregate-suite requirement: broaden or repeat validation when
    changed paths, failures, required checks, or unresolved risk justify it. If
@@ -48,20 +43,20 @@ developer instructions and the repository/workspace safety boundaries below.
    failures and whether they block acceptance; do not fix them silently. Avoid
    tests that merely mirror reversible, low-impact implementation details.
 
-7. Subject to higher-priority system/developer instructions and explicit
+6. Subject to higher-priority system/developer instructions and explicit
    project safety boundaries, the current request takes precedence over
    procedural defaults in skills or later non-safety guidance. If an instruction
    blocks completion, identify its exact source file and section, quote the
    exact blocking rule, explain the conflict, and complete independent
    authorized work rather than silently abandoning it.
 
-8. Delegate independent, bounded research, review, or test analysis when tools
+7. Delegate independent, bounded research, review, or test analysis when tools
    support it and delegation improves speed or quality. Give each delegate
    disjoint write ownership or read-only work; never permit shared writes, and
    verify delegated findings before reporting success. Do not require recursive
    delegation when the harness does not support it.
 
-9. Use concise plain language. Give brief progress updates during long tasks;
+8. Use concise plain language. Give brief progress updates during long tasks;
    report results first, with exact evidence and remaining blockers at a
    proportionate level of detail.
 
