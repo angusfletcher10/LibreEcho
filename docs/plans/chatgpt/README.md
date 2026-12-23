@@ -2,8 +2,8 @@
 
 The goal is a natural multi-turn conversation on a second-generation Echo Dot
 with the browser closed. The Dot runs the assistant. OpenAI provides the
-speech and language models over the internet. Home Assistant is an optional
-tool in a later phase. No home server is required.
+speech and language models over the internet. Only the optional Home
+Assistant integration requires a home server.
 
 **First milestone** — Say “Alexa” and continue speaking without pausing.
 The same `libreecho-agentd` that owns the wake must receive the beginning of
@@ -23,6 +23,12 @@ mid-sentence. No audio from that turn may reappear after unmute.
 
 These are acceptance goals. Host simulations, ARM builds, physical room tests
 and live API acceptance establish different things.
+
+The [agentd implementation guide](https://github.com/angusfletcher10/LibreEcho-UI/blob/main/docs/architecture/micd.md#agentd-conversation-audio)
+describes build options, service permissions and supported requests. The
+experimental tracking profile is off by default. Device actions require
+explicit permissions on the Dot. Anyone the microphone hears during a
+call can request enabled actions.
 
 ## Who owns the conversation?
 
@@ -76,9 +82,9 @@ sequenceDiagram
   Action button is an explicit manual start, using centre audio from the
   press onwards. A second press ends the turn.
 * Phase 1 drains the selected frames locally. It reports session boundaries
-  and sample counts, with no recordings or provider requests. A short
-  listening flash confirms first audio. Add a continuous cloud microphone
-  indicator before transmitting in Phase 2.
+  and sample counts, with no recordings or provider requests. The WebRTC
+  worker requires the call ring. The ring shows the current direction and
+  stays active until the call ends.
 * The [audio comparison](audio-decision.md) records why we chose a following
   beam. Verify movement, microphone geometry and activation direction on
   hardware before judging separation quality.
@@ -136,10 +142,12 @@ after disconnect. Keep the local capture watchdog and session cap in force.
 
 ## Credentials and transport
 
-Phase 1 needs no credential. For Phase 2, validate GPT-Live's current
-WebRTC signalling, audio negotiation, authentication and event delivery
-on ARM before implementing the transport. Bound the startup queue and
-discard a turn if its beginning can no longer be recovered.
+Phase 1 needs no credential. For Phase 2, verify WebRTC signalling,
+audio negotiation, authentication and event delivery on ARM. Keep up to
+six seconds of audio during setup. Prepare Opus while connecting and
+send the buffered audio in order as soon as the track opens and the
+parent confirms the call is still active. Discard a turn if its
+beginning can no longer be recovered.
 
 For development on a Mac, create a dedicated
 [1Password Environment](https://www.1password.dev/environments) with
@@ -177,6 +185,22 @@ as a proposal. Bind work to a session, request and transcript revision.
 * Record a stable operation ID before dispatch. If the reply is lost,
   reconcile with the owning service before retrying. Speak only verified
   outcomes and explain uncertainty when reconciliation fails.
+
+## Conversation history
+
+[Dot Monitor](https://github.com/angusfletcher10/LibreEcho-UI/blob/main/tools/micd/monitor/README.md)
+shows speaker turns, optional events and separate microphone and speaker
+tracks. The Dot stores call summaries, transcripts and events privately.
+For connected calls it can also save a two-channel WAV starting at wake
+delivery. A mute or capture failure discards that recording. Text and
+events already received can remain in history.
+
+The Dot limits audio to 64 MiB and reserves space for the system. With
+the USB monitor running, the Mac copies completed recordings, verifies
+the local files against the originals, then removes only the verified
+WAV from the Dot. Mac copies remain until the owner removes them.
+Opening saved conversations directly leaves the live feed disconnected.
+Microphone overrides expire automatically after 12 seconds without renewal.
 
 ## Audio lab and replay
 
@@ -223,8 +247,8 @@ actually goes quiet. Use replay to isolate one processing change at a time.
    with a simple channel average.
 2. Measure echo reduction in quiet speaker-only segments. During overlapping
    speech, score missed words, false cutoffs and interruption delay.
-   Investigate per-microphone AEC only if failures track beam changes and
-   CPU measurements support multiple filters.
+   Check that per-microphone echo cancellation can keep up with capture
+   during beam changes.
 3. Compare suppression off, the existing Wiener filter
    (about 16 ms additional delay) and an optional on-device neural filter
    such as RNNoise if resources allow. The existing filter lives in
